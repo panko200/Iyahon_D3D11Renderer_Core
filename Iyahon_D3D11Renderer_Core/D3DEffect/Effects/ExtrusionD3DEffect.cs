@@ -3,7 +3,10 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Iyahon_D3D11Renderer_Core.D3DEffect;
+using Iyahon_D3D11Renderer_Core.D3DEffect.MeshDeform;
 using Iyahon_D3D11Renderer_Core.Lighting;
+using Iyahon_D3D11Renderer_Core.Viewport3D.Modeling;
+using Iyahon_D3D11Renderer_Core.Viewport3D.Modifiers;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -15,18 +18,23 @@ namespace Iyahon_D3D11Renderer_Core.D3DEffect.Effects;
 /// Extrusion effect.
 /// Raymarches through a box volume to create 3D extrusion from alpha shape.
 /// </summary>
-public sealed class ExtrusionD3DEffect : IOitCapableD3DEffect
+public sealed class ExtrusionD3DEffect
+    : IOitCapableD3DEffect, ILatticeDeformableD3DEffect, IModifierDeformableD3DEffect, IEffectLocalBoundsProvider
 {
     public string Name => "押し出し";
     public string Category => "3Dオブジェクト";
 
     // Effect-specific parameters
+    public ExtrusionRenderMode RenderMode { get; set; } = ExtrusionRenderMode.Raymarch;
+    public bool FillAlpha { get; set; } = true;
     public float Thickness { get; set; } = 100f;
     public float LightIntensity { get; set; } = 0.5f;
     public float AlphaThreshold { get; set; } = 0.5f;
     public int ExtrusionType { get; set; } = 1; // 1=Image, 2=Solid
     public Vector4 SideColor { get; set; } = new Vector4(1f, 1f, 1f, 1f);
     public float Attenuation { get; set; } = 0f;
+    public Lattice3DData? Lattice { get; set; }
+    public string? ModifierStackJson { get; set; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ExtrusionVertex
@@ -79,7 +87,27 @@ public sealed class ExtrusionD3DEffect : IOitCapableD3DEffect
     private ID3D11SamplerState? _detailSampler;
     private ID3D11RasterizerState? _rasterCullFront;
     private ID3D11RasterizerState? _rasterCullBack;
+    private ID3D11RasterizerState? _rasterShadowCullFront;
+    private ID3D11RasterizerState? _rasterShadowCullBack;
     private int _indexCount;
+    private readonly AlphaContourExtractor _contourExtractor = new();
+    private readonly D3DEffectMeshRenderer _meshRenderer = new();
+    private string _lastCheckedJson = string.Empty;
+    private bool _lastHasMods;
+    private bool _usedMeshThisFrame;
+
+    public bool TryGetDeformedLocalBounds(out Vector3 min, out Vector3 max)
+    {
+        if (_usedMeshThisFrame && _meshRenderer.HasLastLocalBounds)
+        {
+            min = _meshRenderer.LastLocalBoundsMin;
+            max = _meshRenderer.LastLocalBoundsMax;
+            return true;
+        }
+        min = default;
+        max = default;
+        return false;
+    }
 
     // 2byte chars cause shader load errors - keep comments in ASCII only
     private const string ShaderSource = @"
@@ -304,22 +332,27 @@ float4 EvaluateExtrusionShading(
     }
 
     float3 albedoLinear = SrgbToLinearUnclamped(straightRgb) * TintColor.rgb;
+    bool isUnlit = (MaterialParams.w < -0.5);
     float roughness = (MaterialParams.w > 0.5) ? MaterialParams.y : clamp(DefaultRoughness * 0.85, 0.15, 0.90);
     float metallic = (MaterialParams.w > 0.5) ? MaterialParams.x : 0.0;
     float clearcoat = (MaterialParams.w > 0.5) ? MaterialParams.z : 0.0;
 
     float2 dUv = hitUV * max(DetailParams.w, 0.001);
-    if (DetailParams.y > 0.5)
+    if (!isUnlit && DetailParams.y > 0.5)
     {
         worldNormal = PerturbNormalCotangent(worldNormal, worldHit.xyz, dUv, gNormalMap.SampleLevel(gDetailSampler, dUv, 0), DetailParams.x);
     }
-    if (DetailParams.z > 0.5)
+    if (!isUnlit && DetailParams.z > 0.5)
     {
         ApplyRoughMetalSample(gRoughMetal.SampleLevel(gDetailSampler, dUv, 0), DetailParams.z, roughness, metallic);
     }
 
     float3 litRgb;
-    if (UseSimpleLight < 0.5)
+    if (isUnlit)
+    {
+        litRgb = albedoLinear;
+    }
+    else if (UseSimpleLight < 0.5)
     {
         float3 lgtVal = CalcDynamicLgtPbrEx(albedoLinear, worldNormal, worldHit.xyz, screenPos, metallic, roughness, clearcoat);
         litRgb = lgtVal * sideFade;
@@ -334,7 +367,7 @@ float4 EvaluateExtrusionShading(
         litRgb = lgtVal;
     }
 
-    if (EmissiveColor.w > 0.0)
+    if (EmissiveColor.w > 0.0 && (isUnlit || WbParams0.x < 0.5 || WbParams0.z < 0.5))
     {
         litRgb += EmissiveColor.rgb * EmissiveColor.w;
     }
@@ -537,6 +570,24 @@ float PS_Extrusion_SemiDepthOnly(PSInput input) : SV_Depth
                 DepthClipEnable = false,
             });
 
+            _rasterShadowCullFront = device.CreateRasterizerState(new RasterizerDescription
+            {
+                FillMode = FillMode.Solid,
+                CullMode = CullMode.Front,
+                DepthClipEnable = true,
+                ScissorEnable = true,
+                SlopeScaledDepthBias = 1.5f,
+            });
+
+            _rasterShadowCullBack = device.CreateRasterizerState(new RasterizerDescription
+            {
+                FillMode = FillMode.Solid,
+                CullMode = CullMode.Back,
+                DepthClipEnable = true,
+                ScissorEnable = true,
+                SlopeScaledDepthBias = 1.5f,
+            });
+
             CreateCubeGeometry(device);
 
             _devicePointer = device.NativePointer;
@@ -612,6 +663,19 @@ float PS_Extrusion_SemiDepthOnly(PSInput input) : SV_Depth
                        D3DRenderContext renderContext)
     {
         if (!_initialized || _vs == null || _psOpaque == null || _psShadow == null) return;
+
+        bool hasMods = D3DEffectMeshRenderer.HasEnabledModifiersCached(
+            ModifierStackJson, ref _lastCheckedJson, ref _lastHasMods);
+        bool hasLattice = !hasMods && Lattice is { } lat && Lattice3DSolver.HasAnyNonZeroOffset(in lat);
+        bool useMesh3D = RenderMode == ExtrusionRenderMode.Mesh3D || hasMods || hasLattice;
+
+        if (useMesh3D)
+        {
+            _usedMeshThisFrame = true;
+            RenderSolidExtrusionMesh(ctx, device, inputSrv, renderContext, hasMods, hasLattice);
+            return;
+        }
+        _usedMeshThisFrame = false;
 
         float safeThickness = MathF.Abs(Thickness) < 0.01f ? 0.01f : Thickness;
         var scaleMatrix = Matrix4x4.CreateScale(1f, 1f, safeThickness);
@@ -729,9 +793,11 @@ float PS_Extrusion_SemiDepthOnly(PSInput input) : SV_Depth
             PassAlphaMax = passAlphaMax,
             SideColor = SideColor,
             CameraLocalPos = cameraLocalPos,
-            MaterialParams = hasMat
-                ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, 1f)
-                : Vector4.Zero,
+            MaterialParams = renderContext.DisableLighting
+                ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, -1f)
+                : (hasMat
+                    ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, 1f)
+                    : Vector4.Zero),
             TintColor = hasMat ? mat.TintColor : Vector4.One,
             EmissiveColor = hasMat ? mat.EmissiveColor : Vector4.Zero,
             DetailParams = hasMat
@@ -744,7 +810,11 @@ float PS_Extrusion_SemiDepthOnly(PSInput input) : SV_Depth
         };
         ctx.UpdateSubresource(in cb, _cbBuffer!);
 
-        ctx.RSSetState(isMirrored ? _rasterCullBack : _rasterCullFront);
+        bool effectiveMirrored = renderContext.HalfScreenWidth > 0f ? isMirrored : !isMirrored;
+        if (renderContext.IsShadowPass)
+            ctx.RSSetState(effectiveMirrored ? _rasterShadowCullBack : _rasterShadowCullFront);
+        else
+            ctx.RSSetState(effectiveMirrored ? _rasterCullBack : _rasterCullFront);
 
         ctx.IASetInputLayout(_inputLayout);
         ctx.IASetVertexBuffer(0, _vertexBuffer!, Marshal.SizeOf<ExtrusionVertex>(), 0);
@@ -769,8 +839,121 @@ float PS_Extrusion_SemiDepthOnly(PSInput input) : SV_Depth
         ctx.PSSetShaderResource(6, null!);
     }
 
+    private static bool StackNeedsCurveSubdivision(MeshModifierStack? stack)
+    {
+        if (stack == null) return false;
+        for (int i = 0; i < stack.Items.Count; i++)
+        {
+            var m = stack.Items[i];
+            if (!m.Enabled) continue;
+            if (m.Type is MeshModifierType.SimpleDeform or MeshModifierType.Lattice or MeshModifierType.Displace
+                or MeshModifierType.Shrinkwrap or MeshModifierType.SubdivisionSimple
+                or MeshModifierType.SubdivisionCatmullClark or MeshModifierType.Boolean or MeshModifierType.Bevel)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool StackHasMultiplier(MeshModifierStack? stack)
+    {
+        if (stack == null) return false;
+        for (int i = 0; i < stack.Items.Count; i++)
+        {
+            var m = stack.Items[i];
+            if (!m.Enabled) continue;
+            if (m.Type == MeshModifierType.Mirror || (m.Type == MeshModifierType.Array && m.ArrayCount > 1))
+                return true;
+        }
+        return false;
+    }
+
+    private void RenderSolidExtrusionMesh(
+        ID3D11DeviceContext ctx,
+        ID3D11Device device,
+        ID3D11ShaderResourceView inputSrv,
+        D3DRenderContext renderContext,
+        bool hasMods,
+        bool hasLattice)
+    {
+        int texW = Math.Max(1, renderContext.TextureWidth);
+        int texH = Math.Max(1, renderContext.TextureHeight);
+        bool reuseLast = renderContext.IsSemiTransPass || renderContext.IsOitPass;
+
+        var loops = _contourExtractor.ExtractContours(
+            device, ctx, inputSrv, texW, texH, AlphaThreshold, reuseLast, out ulong contourHash, renderContext.FrameSequenceId);
+
+        MeshModifierStack? modStack = null;
+        if (hasMods && !MeshModifierStack.TryDeserialize(ModifierStackJson, out modStack))
+            modStack = null;
+
+        bool needsCurve = hasLattice || StackNeedsCurveSubdivision(modStack);
+        bool hasMultiplier = StackHasMultiplier(modStack);
+        int capSubdiv = !needsCurve ? 1 : (hasMultiplier ? 10 : 16);
+        int zSteps = !needsCurve ? 1 : (hasMultiplier ? 6 : 10);
+
+        Vector3 mirrorOrigin = hasMods
+            ? D3DEffectMeshRenderer.ComputeEffectMirrorOrigin(texW, texH, Thickness, renderContext.BoundsCenter, renderContext.CenterPoint3D)
+            : Vector3.Zero;
+
+        string opKey = hasMods
+            ? $"{ModifierStackJson}:{mirrorOrigin.X:G5},{mirrorOrigin.Y:G5},{mirrorOrigin.Z:G5}"
+            : (hasLattice
+                ? ("L:" + D3DEffectMeshRenderer.BuildLatticeCacheKey(Lattice!.Value))
+                : "SOLID");
+        string cacheKey = $"EXT:{contourHash:X16}:{texW}x{texH}:{Thickness:G5}:{capSubdiv}x{zSteps}:{opKey}";
+
+        if (!_meshRenderer.IsMeshCached(cacheKey))
+        {
+            var baseMesh = D3DEffectMeshRenderer.BuildSolidExtrusionMesh(
+                loops, texW, texH, Thickness,
+                capSubdiv: capSubdiv, zSteps: zSteps,
+                _contourExtractor.LastGridWidth, _contourExtractor.LastGridHeight);
+
+            EditableMesh evaluated;
+            if (hasMods && modStack != null)
+            {
+                MeshModifierStack.ApplyMirrorOrigin(modStack, mirrorOrigin);
+                evaluated = MeshModifierEvaluator.Evaluate(baseMesh, modStack);
+            }
+            else if (hasLattice)
+            {
+                var latVal = Lattice!.Value;
+                D3DEffectMeshRenderer.ApplyLatticeToEditableMesh(baseMesh, in latVal);
+                evaluated = baseMesh;
+            }
+            else
+            {
+                evaluated = baseMesh;
+            }
+
+            _meshRenderer.UpdateFromEditableMesh(device, ctx, evaluated, texW, texH, cacheKey);
+        }
+
+        if (_meshRenderer.CapIndexCount > 0)
+        {
+            _meshRenderer.DrawRange(
+                ctx, inputSrv, renderContext,
+                _meshRenderer.CapIndexStart, _meshRenderer.CapIndexCount,
+                sideMode: 0, renderContext.AlphaThreshold, LightIntensity, Attenuation, SideColor,
+                shapeAlphaThreshold: AlphaThreshold, fillAlpha: FillAlpha);
+        }
+        if (_meshRenderer.SideIndexCount > 0)
+        {
+            int sideMode = ExtrusionType == 2 ? 2 : 1;
+            _meshRenderer.DrawRange(
+                ctx, inputSrv, renderContext,
+                _meshRenderer.SideIndexStart, _meshRenderer.SideIndexCount,
+                sideMode, renderContext.AlphaThreshold, LightIntensity, Attenuation, SideColor);
+        }
+    }
+
     public void Dispose()
     {
+        _contourExtractor.Dispose();
+        _meshRenderer.Dispose();
+        _usedMeshThisFrame = false;
         _vs?.Dispose(); _vs = null;
         _psOpaque?.Dispose(); _psOpaque = null;
         _psSemiTrans?.Dispose(); _psSemiTrans = null;
@@ -785,6 +968,8 @@ float PS_Extrusion_SemiDepthOnly(PSInput input) : SV_Depth
         _detailSampler?.Dispose(); _detailSampler = null;
         _rasterCullFront?.Dispose(); _rasterCullFront = null;
         _rasterCullBack?.Dispose(); _rasterCullBack = null;
+        _rasterShadowCullFront?.Dispose(); _rasterShadowCullFront = null;
+        _rasterShadowCullBack?.Dispose(); _rasterShadowCullBack = null;
         _devicePointer = IntPtr.Zero;
         _initialized = false;
     }

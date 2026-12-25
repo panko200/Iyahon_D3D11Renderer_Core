@@ -22,7 +22,8 @@ internal static class MeshModifierEvaluator
         SceneModifierContext? sceneCtx = null,
         int selfLayer = -1,
         Matrix4x4? selfModelToWorld = null,
-        HashSet<int>? visitingLayers = null)
+        HashSet<int>? visitingLayers = null,
+        ShaderEvalTime? evalTime = null)
     {
         if (stack == null || !stack.HasEnabledModifiers)
             return baseMesh.Clone();
@@ -36,9 +37,10 @@ internal static class MeshModifierEvaluator
             if (!mod.Enabled) continue;
 
             EditableMesh next = EvaluateSingleInternal(
-                current, mod, sceneCtx, selfLayer, selfWorld, visitingLayers);
+                current, mod, sceneCtx, selfLayer, selfWorld, visitingLayers, evalTime);
 
-            if (next.Faces.Count > MaxOutputFaces || next.Vertices.Count > MaxOutputVertices)
+            bool grew = next.Faces.Count > current.Faces.Count || next.Vertices.Count > current.Vertices.Count;
+            if (grew && (next.Faces.Count > MaxOutputFaces || next.Vertices.Count > MaxOutputVertices))
                 break;
 
             current = next;
@@ -54,13 +56,14 @@ internal static class MeshModifierEvaluator
         SceneModifierContext? sceneCtx = null,
         int selfLayer = -1,
         Matrix4x4? selfModelToWorld = null,
-        bool ignoreEnabled = true)
+        bool ignoreEnabled = true,
+        ShaderEvalTime? evalTime = null)
     {
         if (!ignoreEnabled && !mod.Enabled)
             return baseMesh.Clone();
 
         var result = EvaluateSingleInternal(
-            baseMesh, mod, sceneCtx, selfLayer, selfModelToWorld ?? Matrix4x4.Identity, visitingLayers: null);
+            baseMesh, mod, sceneCtx, selfLayer, selfModelToWorld ?? Matrix4x4.Identity, visitingLayers: null, evalTime);
         PreserveRefBounds(baseMesh, result);
         return result;
     }
@@ -84,7 +87,8 @@ internal static class MeshModifierEvaluator
         SceneModifierContext? sceneCtx,
         int selfLayer,
         in Matrix4x4 selfWorld,
-        HashSet<int>? visitingLayers)
+        HashSet<int>? visitingLayers,
+        ShaderEvalTime? evalTime = null)
     {
         return mod.Type switch
         {
@@ -101,7 +105,11 @@ internal static class MeshModifierEvaluator
                 keepCorners: true, smoothShading: false),
             MeshModifierType.SubdivisionCatmullClark => ApplySubdivision(input, mod.SubdivLevels, catmullClark: true,
                 keepCorners: mod.SubdivKeepCorners, smoothShading: mod.SubdivSmoothShading),
+            MeshModifierType.SimpleDeform => ApplySimpleDeform(input, mod),
             MeshModifierType.Displace => ApplyDisplace(input, mod),
+            MeshModifierType.Lattice => ApplyLattice(input, mod),
+            MeshModifierType.GeometryNodes => GeometryNodes.GeometryNodeEvaluator.Evaluate(
+                input, mod.GeometryNodesJson, evalTime, sceneCtx, selfLayer, selfWorld, visitingLayers),
             _ => input.Clone()
         };
     }
@@ -161,14 +169,14 @@ internal static class MeshModifierEvaluator
     private static EditableMesh ApplyMirror(EditableMesh input, MeshModifierItem mod)
     {
         var current = input.Clone();
-        if (mod.MirrorX) current = MirrorSingleAxis(current, 0, mod.MirrorBisectX, mod.MirrorFlipX, mod.MirrorMerge, mod.MirrorMergeThreshold, mod.MirrorClip);
-        if (mod.MirrorY) current = MirrorSingleAxis(current, 1, mod.MirrorBisectY, mod.MirrorFlipY, mod.MirrorMerge, mod.MirrorMergeThreshold, mod.MirrorClip);
-        if (mod.MirrorZ) current = MirrorSingleAxis(current, 2, mod.MirrorBisectZ, mod.MirrorFlipZ, mod.MirrorMerge, mod.MirrorMergeThreshold, mod.MirrorClip);
+        if (mod.MirrorX) current = MirrorSingleAxis(current, 0, mod.MirrorOriginX, mod.MirrorBisectX, mod.MirrorFlipX, mod.MirrorMerge, mod.MirrorMergeThreshold, mod.MirrorClip);
+        if (mod.MirrorY) current = MirrorSingleAxis(current, 1, mod.MirrorOriginY, mod.MirrorBisectY, mod.MirrorFlipY, mod.MirrorMerge, mod.MirrorMergeThreshold, mod.MirrorClip);
+        if (mod.MirrorZ) current = MirrorSingleAxis(current, 2, mod.MirrorOriginZ, mod.MirrorBisectZ, mod.MirrorFlipZ, mod.MirrorMerge, mod.MirrorMergeThreshold, mod.MirrorClip);
         return current;
     }
 
     private static EditableMesh MirrorSingleAxis(
-        EditableMesh src, int axis, bool bisect, bool flipSide, bool merge, float mergeThresh, bool clip)
+        EditableMesh src, int axis, float originCoord, bool bisect, bool flipSide, bool merge, float mergeThresh, bool clip)
     {
         if (src.Vertices.Count == 0) return src;
         if (src.Faces.Count * 2 > MaxOutputFaces || src.Vertices.Count * 2 > MaxOutputVertices)
@@ -190,7 +198,7 @@ internal static class MeshModifierEvaluator
 
         var work = src;
         if (bisect)
-            work = BisectMeshOnAxis(src, axis, keepNegativeSide: flipSide);
+            work = BisectMeshOnAxis(src, axis, originCoord, keepNegativeSide: flipSide);
 
         float halfWeld = merge ? MathF.Max(1e-6f, mergeThresh * 0.5f) : 0f;
         float clipEps = clip ? MathF.Max(halfWeld, 0.005f) : halfWeld;
@@ -203,9 +211,9 @@ internal static class MeshModifierEvaluator
         {
             var ov = work.Vertices[i].Clone();
             float c = GetC(ov.Position);
-            bool onPlane = merge && MathF.Abs(c) <= clipEps;
+            bool onPlane = merge && MathF.Abs(c - originCoord) <= clipEps;
             if (onPlane)
-                ov.Position = SetC(ov.Position, 0f);
+                ov.Position = SetC(ov.Position, originCoord);
 
             int idx = dst.Vertices.Count;
             dst.Vertices.Add(ov);
@@ -218,7 +226,7 @@ internal static class MeshModifierEvaluator
             else
             {
                 var mv = ov.Clone();
-                mv.Position = MirrorVec(ov.Position);
+                mv.Position = SetC(ov.Position, 2f * originCoord - GetC(ov.Position));
                 mv.Normal = MirrorVec(ov.Normal);
                 int mIdx = dst.Vertices.Count;
                 dst.Vertices.Add(mv);
@@ -261,20 +269,26 @@ internal static class MeshModifierEvaluator
                 dst.Faces.Add(fMir);
         }
 
-        // 元のルーズ辺も複製
-        for (int ei = 0; ei < work.Edges.Count; ei++)
+        // 元のルーズ辺も複製 (EnsureEdge の O(E^2) 回避のため直接追加)
+        if (work.Edges.Count > 0)
         {
-            var e = work.Edges[ei];
-            dst.EnsureEdge(origMap[e.V0], origMap[e.V1]);
-            dst.EnsureEdge(mirMap[e.V0], mirMap[e.V1]);
+            dst.Edges.Capacity = Math.Max(dst.Edges.Count, work.Edges.Count * 2);
+            for (int ei = 0; ei < work.Edges.Count; ei++)
+            {
+                var e = work.Edges[ei];
+                int a0 = origMap[e.V0], b0 = origMap[e.V1];
+                if (a0 != b0) dst.Edges.Add(new EditableEdge(a0, b0));
+                int a1 = mirMap[e.V0], b1 = mirMap[e.V1];
+                if (a1 != b1) dst.Edges.Add(new EditableEdge(a1, b1));
+            }
         }
 
-        dst.RebuildEdges(preserveLooseEdges: true);
+        dst.RebuildEdges(preserveLooseEdges: work.Edges.Count > 0);
         dst.RecalculateNormals();
         return dst;
     }
 
-    private static EditableMesh BisectMeshOnAxis(EditableMesh src, int axis, bool keepNegativeSide)
+    private static EditableMesh BisectMeshOnAxis(EditableMesh src, int axis, float originCoord, bool keepNegativeSide)
     {
         float GetC(Vector3 p) => axis switch { 0 => p.X, 1 => p.Y, _ => p.Z };
         float sign = keepNegativeSide ? -1f : 1f;
@@ -310,8 +324,8 @@ internal static class MeshModifierEvaluator
                 int iB = vi[(k + 1) % n];
                 var vA = src.Vertices[iA];
                 var vB = src.Vertices[iB];
-                float dA = GetC(vA.Position) * sign;
-                float dB = GetC(vB.Position) * sign;
+                float dA = (GetC(vA.Position) - originCoord) * sign;
+                float dB = (GetC(vB.Position) - originCoord) * sign;
                 bool inA = dA >= -eps;
                 bool inB = dB >= -eps;
 
@@ -647,13 +661,14 @@ internal static class MeshModifierEvaluator
         if (baseV > 0)
             count = Math.Min(count, Math.Max(1, MaxOutputVertices / baseV));
 
+        dst.Vertices.Capacity = baseV * count;
+        dst.Faces.Capacity = baseF * count;
+
         Matrix4x4 curMat = Matrix4x4.Identity;
-        var vertOffsetPerCopy = new int[count];
 
         for (int c = 0; c < count; c++)
         {
             int startV = dst.Vertices.Count;
-            vertOffsetPerCopy[c] = startV;
 
             for (int vi = 0; vi < input.Vertices.Count; vi++)
             {
@@ -686,8 +701,8 @@ internal static class MeshModifierEvaluator
         if (mod.ArrayMerge && mod.ArrayMergeThreshold > 1e-6f && count > 1)
             WeldVerticesByThreshold(dst, mod.ArrayMergeThreshold);
 
-        dst.RebuildEdges(false);
-        dst.RecalculateNormals();
+        if (hasRotOrScale || mod.ArrayMerge)
+            dst.RecalculateNormals();
         return dst;
     }
 
@@ -1480,6 +1495,485 @@ internal static class MeshModifierEvaluator
         bool hasNeg = d1 < 0f || d2 < 0f || d3 < 0f;
         bool hasPos = d1 > 0f || d2 > 0f || d3 > 0f;
         return !(hasNeg && hasPos);
+    }
+
+    #endregion
+
+    #region 9. シンプル変形 (Simple Deform: Twist / Bend / Taper / Stretch)
+
+    private static EditableMesh ApplySimpleDeform(EditableMesh input, MeshModifierItem mod)
+    {
+        var work = input.Clone();
+        if (work.Vertices.Count == 0)
+            return work;
+
+        var axis = mod.SimpleDeformAxis;
+        bool lockU = axis switch
+        {
+            SimpleDeformAxisKind.X => mod.SimpleDeformLockY,
+            SimpleDeformAxisKind.Y => mod.SimpleDeformLockZ,
+            _ => mod.SimpleDeformLockX,
+        };
+        bool lockV = axis switch
+        {
+            SimpleDeformAxisKind.X => mod.SimpleDeformLockZ,
+            SimpleDeformAxisKind.Y => mod.SimpleDeformLockX,
+            _ => mod.SimpleDeformLockY,
+        };
+
+        void ToCanon(Vector3 p, out float u, out float v, out float w)
+        {
+            switch (axis)
+            {
+                case SimpleDeformAxisKind.X:
+                    u = p.Y; v = p.Z; w = p.X;
+                    break;
+                case SimpleDeformAxisKind.Y:
+                    u = p.Z; v = p.X; w = p.Y;
+                    break;
+                default:
+                    u = p.X; v = p.Y; w = p.Z;
+                    break;
+            }
+        }
+
+        Vector3 FromCanon(float u, float v, float w) => axis switch
+        {
+            SimpleDeformAxisKind.X => new Vector3(w, u, v),
+            SimpleDeformAxisKind.Y => new Vector3(v, w, u),
+            _ => new Vector3(u, v, w),
+        };
+
+        float uMin = float.MaxValue, uMax = float.MinValue;
+        float wMin = float.MaxValue, wMax = float.MinValue;
+        for (int i = 0; i < work.Vertices.Count; i++)
+        {
+            ToCanon(work.Vertices[i].Position, out float u, out _, out float w);
+            if (u < uMin) uMin = u;
+            if (u > uMax) uMax = u;
+            if (w < wMin) wMin = w;
+            if (w > wMax) wMax = w;
+        }
+
+        float limMin = Math.Clamp(mod.SimpleDeformLimitMin, 0f, 1f);
+        float limMax = Math.Clamp(mod.SimpleDeformLimitMax, limMin, 1f);
+
+        switch (mod.SimpleDeformMode)
+        {
+            case SimpleDeformModeKind.Twist:
+            {
+                float wSpan = wMax - wMin;
+                if (wSpan < 1e-6f) return work;
+                float lo = wMin + limMin * wSpan;
+                float hi = wMin + limMax * wSpan;
+                float activeCenter = 0.5f * (lo + hi);
+                float activeSpan = MathF.Max(hi - lo, 1e-6f);
+                float angleRad = mod.SimpleDeformAngleDeg * (MathF.PI / 180f);
+                if (MathF.Abs(angleRad) < 1e-6f) return work;
+
+                for (int i = 0; i < work.Vertices.Count; i++)
+                {
+                    ToCanon(work.Vertices[i].Position, out float u, out float v, out float w);
+                    float wClamped = Math.Clamp(w, lo, hi);
+                    float s = (wClamped - activeCenter) / activeSpan;
+                    float theta = angleRad * s;
+                    float cos = MathF.Cos(theta);
+                    float sin = MathF.Sin(theta);
+                    float nu = lockU ? u : (u * cos - v * sin);
+                    float nv = lockV ? v : (u * sin + v * cos);
+                    work.Vertices[i].Position = FromCanon(nu, nv, w);
+                }
+                break;
+            }
+
+            case SimpleDeformModeKind.Bend:
+            {
+                float uSpan = uMax - uMin;
+                if (uSpan < 1e-6f) return work;
+                float angleRad = mod.SimpleDeformAngleDeg * (MathF.PI / 180f);
+                if (MathF.Abs(angleRad) < 1e-5f) return work;
+
+                float lo = uMin + limMin * uSpan;
+                float hi = uMin + limMax * uSpan;
+                float activeCenter = 0.5f * (lo + hi);
+                float activeSpan = MathF.Max(hi - lo, 1e-6f);
+                float k = angleRad / activeSpan;
+                float radius = 1f / k;
+
+                for (int i = 0; i < work.Vertices.Count; i++)
+                {
+                    ToCanon(work.Vertices[i].Position, out float u, out float v, out float w);
+                    float uClamped = Math.Clamp(u, lo, hi);
+                    float uRem = u - uClamped;
+                    float du = uClamped - activeCenter;
+                    float theta = du * k;
+                    float sT = MathF.Sin(theta);
+                    float cT = MathF.Cos(theta);
+                    float nu = activeCenter + (radius - v) * sT + uRem * cT;
+                    float nv = radius - (radius - v) * cT + uRem * sT;
+                    work.Vertices[i].Position = FromCanon(nu, nv, w);
+                }
+                break;
+            }
+
+            case SimpleDeformModeKind.Taper:
+            {
+                float wSpan = wMax - wMin;
+                if (wSpan < 1e-6f) return work;
+                float lo = wMin + limMin * wSpan;
+                float hi = wMin + limMax * wSpan;
+                float activeCenter = 0.5f * (lo + hi);
+                float activeSpan = MathF.Max(hi - lo, 1e-6f);
+                float factor = mod.SimpleDeformFactor;
+
+                for (int i = 0; i < work.Vertices.Count; i++)
+                {
+                    ToCanon(work.Vertices[i].Position, out float u, out float v, out float w);
+                    float wClamped = Math.Clamp(w, lo, hi);
+                    float sNorm = ((wClamped - activeCenter) / activeSpan) * 2f;
+                    float sc = 1f + factor * sNorm;
+                    float nu = lockU ? u : u * sc;
+                    float nv = lockV ? v : v * sc;
+                    work.Vertices[i].Position = FromCanon(nu, nv, w);
+                }
+                break;
+            }
+
+            case SimpleDeformModeKind.Stretch:
+            {
+                float wSpan = wMax - wMin;
+                if (wSpan < 1e-6f) return work;
+                float lo = wMin + limMin * wSpan;
+                float hi = wMin + limMax * wSpan;
+                float activeCenter = 0.5f * (lo + hi);
+                float activeSpan = MathF.Max(hi - lo, 1e-6f);
+                float factor = mod.SimpleDeformFactor;
+
+                for (int i = 0; i < work.Vertices.Count; i++)
+                {
+                    ToCanon(work.Vertices[i].Position, out float u, out float v, out float w);
+                    float wClamped = Math.Clamp(w, lo, hi);
+                    float wRem = w - wClamped;
+                    float dw = wClamped - activeCenter;
+                    float sNorm = (dw / activeSpan) * 2f;
+                    float scUv = MathF.Max(0.01f, 1f + (sNorm * sNorm - 1f) * factor);
+                    float nu = lockU ? u : u * scUv;
+                    float nv = lockV ? v : v * scUv;
+                    float nw = activeCenter + dw * (1f + factor) + wRem;
+                    work.Vertices[i].Position = FromCanon(nu, nv, nw);
+                }
+                break;
+            }
+        }
+
+        for (int fi = 0; fi < work.Faces.Count; fi++)
+            work.Faces[fi].FaceCornerNormals = null;
+        work.RecalculateNormals();
+        return work;
+    }
+
+    private static EditableMesh ApplyLattice(EditableMesh input, MeshModifierItem mod)
+    {
+        if (input.Vertices.Count == 0)
+            return input.Clone();
+
+        int cx = Math.Max(2, mod.LatticeCountX);
+        int cy = Math.Max(2, mod.LatticeCountY);
+        int cz = Math.Max(1, mod.LatticeCountZ);
+        int expected = cx * cy * cz;
+
+        var lattice = new D3DEffect.MeshDeform.Lattice3DData
+        {
+            CountX = cx,
+            CountY = cy,
+            CountZ = cz,
+            Interpolation = (D3DEffect.MeshDeform.D3DLatticeInterpolation)Math.Clamp(mod.LatticeInterpolation, 0, 2),
+            Strength = mod.LatticeStrength,
+            OffsetsPct = D3DEffect.MeshDeform.Lattice3DSolver.UnflattenOffsets(mod.LatticeOffsets, expected),
+        };
+
+        if (!D3DEffect.MeshDeform.Lattice3DSolver.HasAnyNonZeroOffset(in lattice))
+            return input.Clone();
+
+        var work = input.Clone();
+        Vector3 bMin, bMax;
+        if (input.HasRefBounds)
+        {
+            bMin = input.RefBoundsMin;
+            bMax = input.RefBoundsMax;
+        }
+        else
+        {
+            bMin = new Vector3(float.MaxValue);
+            bMax = new Vector3(float.MinValue);
+            for (int i = 0; i < work.Vertices.Count; i++)
+            {
+                var p = work.Vertices[i].Position;
+                bMin = Vector3.Min(bMin, p);
+                bMax = Vector3.Max(bMax, p);
+            }
+        }
+
+        float spanX = MathF.Max(bMax.X - bMin.X, 1e-4f);
+        float spanY = MathF.Max(bMax.Y - bMin.Y, 1e-4f);
+        float rawSpanZ = bMax.Z - bMin.Z;
+        bool flatZ = rawSpanZ <= 1e-4f;
+        float spanZ = flatZ ? 0.5f * (spanX + spanY) : rawSpanZ;
+
+        if (mod.LatticeAutoSubdivide)
+            SubdivideCoarseFacesForLattice(work, spanX, spanY, spanZ, flatZ, cx, cy, cz, mod.LatticeSubdivideCount);
+
+        for (int i = 0; i < work.Vertices.Count; i++)
+        {
+            Vector3 p = work.Vertices[i].Position;
+            float u = (p.X - bMin.X) / spanX;
+            float v = (bMax.Y - p.Y) / spanY;
+            float w = flatZ ? 0.5f : (p.Z - bMin.Z) / rawSpanZ;
+
+            Vector3 d = D3DEffect.MeshDeform.Lattice3DSolver.EvaluateDisplacementFraction(in lattice, u, v, w);
+            // EditableMesh local Y is Y-up, whereas Lattice/UI +Y points down.
+            work.Vertices[i].Position = p + new Vector3(d.X * spanX, -d.Y * spanY, d.Z * spanZ);
+        }
+
+        for (int fi = 0; fi < work.Faces.Count; fi++)
+            work.Faces[fi].FaceCornerNormals = null;
+        work.RecalculateNormals();
+        return work;
+    }
+
+    private static void SubdivideCoarseFacesForLattice(
+        EditableMesh mesh,
+        float spanX, float spanY, float spanZ, bool flatZ,
+        int cx, int cy, int cz,
+        int subdivideCount)
+    {
+        float maxNormEdge;
+        int maxPasses;
+        if (subdivideCount <= 0)
+        {
+            int maxDiv = Math.Max(1, Math.Max(cx - 1, Math.Max(cy - 1, cz - 1)));
+            maxNormEdge = 0.5f / maxDiv;
+            maxPasses = 3;
+        }
+        else
+        {
+            int targetDiv = Math.Clamp(subdivideCount, 1, 32);
+            maxNormEdge = 1.001f / targetDiv;
+            maxPasses = Math.Clamp((int)MathF.Ceiling(MathF.Log2(targetDiv)) + 1, 1, 6);
+        }
+        float maxNormEdgeSq = maxNormEdge * maxNormEdge;
+
+        static ulong PackEdge(int a, int b)
+        {
+            uint lo = (uint)Math.Min(a, b);
+            uint hi = (uint)Math.Max(a, b);
+            return ((ulong)lo << 32) | hi;
+        }
+
+        static EditableVertex LerpVertex(EditableVertex a, EditableVertex b, float t) => new()
+        {
+            Position = Vector3.Lerp(a.Position, b.Position, t),
+            UV = Vector2.Lerp(a.UV, b.UV, t),
+            Color = Vector4.Lerp(a.Color, b.Color, t),
+            Normal = SafeNormalize(Vector3.Lerp(a.Normal, b.Normal, t), Vector3.UnitY),
+        };
+
+        for (int pass = 0; pass < maxPasses; pass++)
+        {
+            if (mesh.Faces.Count >= 80_000 || mesh.Vertices.Count >= 100_000)
+                break;
+
+            var edgeMids = new Dictionary<ulong, int>();
+            for (int fi = 0; fi < mesh.Faces.Count; fi++)
+            {
+                var vi = mesh.Faces[fi].VertexIndices;
+                int n = vi.Count;
+                if (n < 3) continue;
+                for (int k = 0; k < n; k++)
+                {
+                    int a = vi[k];
+                    int b = vi[(k + 1) % n];
+                    ulong key = PackEdge(a, b);
+                    if (edgeMids.ContainsKey(key)) continue;
+
+                    Vector3 d = mesh.Vertices[b].Position - mesh.Vertices[a].Position;
+                    float nx = d.X / spanX;
+                    float ny = d.Y / spanY;
+                    float nz = flatZ ? 0f : (d.Z / spanZ);
+                    if (nx * nx + ny * ny + nz * nz > maxNormEdgeSq)
+                    {
+                        int midIdx = mesh.Vertices.Count;
+                        mesh.Vertices.Add(LerpVertex(mesh.Vertices[a], mesh.Vertices[b], 0.5f));
+                        edgeMids[key] = midIdx;
+                    }
+                }
+            }
+
+            if (edgeMids.Count == 0)
+                break;
+
+            var nextFaces = new List<EditableFace>(mesh.Faces.Count * 2);
+            for (int fi = 0; fi < mesh.Faces.Count; fi++)
+            {
+                var f = mesh.Faces[fi];
+                var vi = f.VertexIndices;
+                int n = vi.Count;
+                if (n < 3) continue;
+
+                bool hasUvs = f.FaceUVs.Count == n;
+                Vector2 GetUv(int corner) => hasUvs ? f.FaceUVs[corner] : mesh.Vertices[vi[corner]].UV;
+
+                var mids = new int[n];
+                int splitCount = 0;
+                for (int k = 0; k < n; k++)
+                {
+                    if (edgeMids.TryGetValue(PackEdge(vi[k], vi[(k + 1) % n]), out int mIdx))
+                    {
+                        mids[k] = mIdx;
+                        splitCount++;
+                    }
+                    else
+                    {
+                        mids[k] = -1;
+                    }
+                }
+
+                if (splitCount == 0)
+                {
+                    nextFaces.Add(f);
+                    continue;
+                }
+
+                void EmitFace(int[] verts, Vector2[] uvs)
+                {
+                    nextFaces.Add(new EditableFace
+                    {
+                        VertexIndices = new List<int>(verts),
+                        FaceUVs = new List<Vector2>(uvs),
+                        MaterialIndex = f.MaterialIndex,
+                        Smooth = f.Smooth,
+                    });
+                }
+
+                if (n == 4 && splitCount == 4)
+                {
+                    int v0 = vi[0], v1 = vi[1], v2 = vi[2], v3 = vi[3];
+                    int m0 = mids[0], m1 = mids[1], m2 = mids[2], m3 = mids[3];
+                    Vector2 uv0 = GetUv(0), uv1 = GetUv(1), uv2 = GetUv(2), uv3 = GetUv(3);
+                    Vector2 mu0 = 0.5f * (uv0 + uv1), mu1 = 0.5f * (uv1 + uv2), mu2 = 0.5f * (uv2 + uv3), mu3 = 0.5f * (uv3 + uv0);
+                    Vector2 uvC = 0.25f * (uv0 + uv1 + uv2 + uv3);
+
+                    int cIdx = mesh.Vertices.Count;
+                    var a0 = mesh.Vertices[v0]; var a1 = mesh.Vertices[v1]; var a2 = mesh.Vertices[v2]; var a3 = mesh.Vertices[v3];
+                    mesh.Vertices.Add(new EditableVertex
+                    {
+                        Position = 0.25f * (a0.Position + a1.Position + a2.Position + a3.Position),
+                        UV = uvC,
+                        Color = 0.25f * (a0.Color + a1.Color + a2.Color + a3.Color),
+                        Normal = SafeNormalize(a0.Normal + a1.Normal + a2.Normal + a3.Normal, Vector3.UnitY),
+                    });
+
+                    EmitFace(new[] { v0, m0, cIdx, m3 }, new[] { uv0, mu0, uvC, mu3 });
+                    EmitFace(new[] { m0, v1, m1, cIdx }, new[] { mu0, uv1, mu1, uvC });
+                    EmitFace(new[] { cIdx, m1, v2, m2 }, new[] { uvC, mu1, uv2, mu2 });
+                    EmitFace(new[] { m3, cIdx, m2, v3 }, new[] { mu3, uvC, mu2, uv3 });
+                }
+                else if (n == 3 && splitCount == 3)
+                {
+                    int v0 = vi[0], v1 = vi[1], v2 = vi[2];
+                    int m0 = mids[0], m1 = mids[1], m2 = mids[2];
+                    Vector2 uv0 = GetUv(0), uv1 = GetUv(1), uv2 = GetUv(2);
+                    Vector2 mu0 = 0.5f * (uv0 + uv1), mu1 = 0.5f * (uv1 + uv2), mu2 = 0.5f * (uv2 + uv0);
+
+                    EmitFace(new[] { v0, m0, m2 }, new[] { uv0, mu0, mu2 });
+                    EmitFace(new[] { m0, v1, m1 }, new[] { mu0, uv1, mu1 });
+                    EmitFace(new[] { m2, m1, v2 }, new[] { mu2, mu1, uv2 });
+                    EmitFace(new[] { m0, m1, m2 }, new[] { mu0, mu1, mu2 });
+                }
+                else if (n == 3 && splitCount == 1)
+                {
+                    int s = mids[0] >= 0 ? 0 : (mids[1] >= 0 ? 1 : 2);
+                    int i0 = s, i1 = (s + 1) % 3, i2 = (s + 2) % 3;
+                    int v0 = vi[i0], v1 = vi[i1], v2 = vi[i2], m = mids[s];
+                    Vector2 uv0 = GetUv(i0), uv1 = GetUv(i1), uv2 = GetUv(i2);
+                    Vector2 mu = 0.5f * (uv0 + uv1);
+
+                    EmitFace(new[] { v0, m, v2 }, new[] { uv0, mu, uv2 });
+                    EmitFace(new[] { m, v1, v2 }, new[] { mu, uv1, uv2 });
+                }
+                else if (n == 3 && splitCount == 2)
+                {
+                    int uEdge = mids[0] < 0 ? 0 : (mids[1] < 0 ? 1 : 2);
+                    int i0 = uEdge, i1 = (uEdge + 1) % 3, i2 = (uEdge + 2) % 3;
+                    int v0 = vi[i0], v1 = vi[i1], v2 = vi[i2];
+                    int mA = mids[i1], mB = mids[i2];
+                    Vector2 uv0 = GetUv(i0), uv1 = GetUv(i1), uv2 = GetUv(i2);
+                    Vector2 muA = 0.5f * (uv1 + uv2), muB = 0.5f * (uv2 + uv0);
+
+                    EmitFace(new[] { mB, mA, v2 }, new[] { muB, muA, uv2 });
+                    float d0A = Vector3.DistanceSquared(mesh.Vertices[v0].Position, mesh.Vertices[mA].Position);
+                    float d1B = Vector3.DistanceSquared(mesh.Vertices[v1].Position, mesh.Vertices[mB].Position);
+                    if (d0A <= d1B)
+                    {
+                        EmitFace(new[] { v0, v1, mA }, new[] { uv0, uv1, muA });
+                        EmitFace(new[] { v0, mA, mB }, new[] { uv0, muA, muB });
+                    }
+                    else
+                    {
+                        EmitFace(new[] { v0, v1, mB }, new[] { uv0, uv1, muB });
+                        EmitFace(new[] { v1, mA, mB }, new[] { uv1, muA, muB });
+                    }
+                }
+                else
+                {
+                    var ringV = new List<int>(n + splitCount);
+                    var ringUv = new List<Vector2>(n + splitCount);
+                    Vector3 cPos = Vector3.Zero;
+                    Vector2 cUv = Vector2.Zero;
+                    Vector4 cCol = Vector4.Zero;
+                    Vector3 cNorm = Vector3.Zero;
+
+                    for (int k = 0; k < n; k++)
+                    {
+                        int vk = vi[k];
+                        Vector2 uvk = GetUv(k);
+                        ringV.Add(vk);
+                        ringUv.Add(uvk);
+                        cPos += mesh.Vertices[vk].Position;
+                        cUv += uvk;
+                        cCol += mesh.Vertices[vk].Color;
+                        cNorm += mesh.Vertices[vk].Normal;
+
+                        if (mids[k] >= 0)
+                        {
+                            ringV.Add(mids[k]);
+                            ringUv.Add(0.5f * (uvk + GetUv((k + 1) % n)));
+                        }
+                    }
+
+                    float invN = 1f / n;
+                    int cIdx = mesh.Vertices.Count;
+                    mesh.Vertices.Add(new EditableVertex
+                    {
+                        Position = cPos * invN,
+                        UV = cUv * invN,
+                        Color = cCol * invN,
+                        Normal = SafeNormalize(cNorm, Vector3.UnitY),
+                    });
+
+                    int rn = ringV.Count;
+                    for (int k = 0; k < rn; k++)
+                    {
+                        int kn = (k + 1) % rn;
+                        EmitFace(new[] { ringV[k], ringV[kn], cIdx }, new[] { ringUv[k], ringUv[kn], cUv * invN });
+                    }
+                }
+            }
+
+            mesh.Faces.Clear();
+            mesh.Faces.AddRange(nextFaces);
+        }
+        mesh.Edges.Clear();
     }
 
     #endregion

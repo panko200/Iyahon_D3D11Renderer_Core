@@ -4,6 +4,7 @@
 using System;
 using System.Buffers;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Vortice.Direct3D11;
@@ -17,6 +18,17 @@ internal static class ModelTextureLoader
     private const int MaxGpuDim = 16384;
     private const uint DdsMagic = 0x20534444; // "DDS "
     private const uint DdsFourCcDx10 = 0x30315844; // "DX10"
+
+    private static readonly ConditionalWeakTable<ID3D11ShaderResourceView, StrongBox<bool>> _opaqueSrvMap = new();
+    private static readonly ConditionalWeakTable<ID3D11ShaderResourceView, StrongBox<bool>> _alphaMaskSrvMap = new();
+    private static readonly StrongBox<bool> TrueBox = new(true);
+    private static readonly StrongBox<bool> FalseBox = new(false);
+
+    public static bool IsFullyOpaqueTexture(ID3D11ShaderResourceView? srv)
+        => srv != null && _opaqueSrvMap.TryGetValue(srv, out var box) && box.Value;
+
+    public static bool IsAlphaCutoutMaskTexture(ID3D11ShaderResourceView? srv)
+        => srv != null && _alphaMaskSrvMap.TryGetValue(srv, out var box) && box.Value;
 
     public static (ID3D11Texture2D Texture, ID3D11ShaderResourceView Srv, long EstimatedBytes)? LoadFromFile(
         ID3D11Device device,
@@ -110,6 +122,10 @@ internal static class ModelTextureLoader
         int origH = src.PixelHeight;
         if (origW <= 0 || origH <= 0) return null;
 
+        bool knownOpaque = src.Format == PixelFormats.Bgr24
+            || src.Format == PixelFormats.Bgr32
+            || src.Format == PixelFormats.Gray8;
+
         int limit = maxTextureSize > 0 ? Math.Min(maxTextureSize, MaxGpuDim) : MaxGpuDim;
         int maxDim = Math.Max(origW, origH);
 
@@ -133,7 +149,7 @@ internal static class ModelTextureLoader
         try
         {
             src.CopyPixels(pixels, stride, 0);
-            return UploadBgraWithMips(device, ctx, pixels.AsSpan(0, byteCount), width, height);
+            return UploadBgraWithMips(device, ctx, pixels.AsSpan(0, byteCount), width, height, knownOpaque);
         }
         finally
         {
@@ -154,7 +170,8 @@ internal static class ModelTextureLoader
         ID3D11DeviceContext ctx,
         ReadOnlySpan<byte> bgraPixels,
         int width,
-        int height)
+        int height,
+        bool knownOpaque = false)
     {
         if (width <= 0 || height <= 0 || width > MaxGpuDim || height > MaxGpuDim)
             return null;
@@ -162,6 +179,29 @@ internal static class ModelTextureLoader
         int rowPitch = width * 4;
         if (bgraPixels.Length < rowPitch * height)
             return null;
+
+        bool isFullyOpaque = knownOpaque;
+        bool isAlphaMask = false;
+        if (!isFullyOpaque)
+        {
+            isFullyOpaque = true;
+            int pixelCount = width * height;
+            int binaryAlphaCount = 0;
+            int transparentCount = 0;
+            for (int i = 0; i < pixelCount; i++)
+            {
+                byte a = bgraPixels[i * 4 + 3];
+                if (a < 252)
+                {
+                    isFullyOpaque = false;
+                    transparentCount++;
+                }
+                if (a <= 24 || a >= 230)
+                    binaryAlphaCount++;
+            }
+            if (!isFullyOpaque && pixelCount > 0 && transparentCount > 0 && (float)binaryAlphaCount / pixelCount >= 0.75f)
+                isAlphaMask = true;
+        }
 
         var texDesc = new Texture2DDescription
         {
@@ -185,6 +225,9 @@ internal static class ModelTextureLoader
             }
             var srv = device.CreateShaderResourceView(tex);
             ctx.GenerateMips(srv);
+            _opaqueSrvMap.AddOrUpdate(srv, isFullyOpaque ? TrueBox : FalseBox);
+            if (isAlphaMask)
+                _alphaMaskSrvMap.AddOrUpdate(srv, TrueBox);
             long estBytes = (long)width * height * 4L * 4L / 3L;
             return (tex, srv, estBytes);
         }
@@ -358,6 +401,18 @@ internal static class ModelTextureLoader
 
                     var tex = device.CreateTexture2D(texDesc, subresources);
                     var srv = device.CreateShaderResourceView(tex);
+                    if (dxgiFormat is Format.BC4_UNorm or Format.BC4_SNorm
+                        or Format.BC5_UNorm or Format.BC5_SNorm
+                        or Format.BC6H_Uf16 or Format.BC6H_Sf16
+                        or Format.B8G8R8X8_UNorm)
+                    {
+                        _opaqueSrvMap.AddOrUpdate(srv, TrueBox);
+                    }
+                    else if (dxgiFormat is Format.BC1_UNorm or Format.BC1_UNorm_SRgb)
+                    {
+                        // DXT1 / BC1 supports only 1-bit cutout alpha
+                        _alphaMaskSrvMap.AddOrUpdate(srv, TrueBox);
+                    }
                     return (tex, srv, totalUploadBytes);
                 }
             }

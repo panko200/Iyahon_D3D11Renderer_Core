@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Iyahon_D3D11Renderer_Core.D3DEffect;
+using Iyahon_D3D11Renderer_Core.D3DEffect.MeshDeform;
 using Iyahon_D3D11Renderer_Core.Lighting;
+using Iyahon_D3D11Renderer_Core.Viewport3D.Modifiers;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -15,7 +17,8 @@ namespace Iyahon_D3D11Renderer_Core.D3DEffect.Effects;
 /// 立方体エフェクト。
 /// 入力テクスチャを立方体の各面にマッピングして描画する。
 /// </summary>
-public sealed class CubeD3DEffect : IOitCapableD3DEffect
+public sealed class CubeD3DEffect
+    : IOitCapableD3DEffect, ILatticeDeformableD3DEffect, IModifierDeformableD3DEffect, IEffectLocalBoundsProvider
 {
     public string Name => "立方体";
     public string Category => "3Dオブジェクト";
@@ -23,6 +26,8 @@ public sealed class CubeD3DEffect : IOitCapableD3DEffect
     // ── エフェクト固有パラメータ（VideoEffect から設定される） ──
     public float DepthScale { get; set; } = 100f;
     public float LightIntensity { get; set; } = 0.5f;
+    public Lattice3DData? Lattice { get; set; }
+    public string? ModifierStackJson { get; set; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CubeVertex
@@ -62,10 +67,31 @@ public sealed class CubeD3DEffect : IOitCapableD3DEffect
     private ID3D11InputLayout? _inputLayout;
     private ID3D11Buffer? _vertexBuffer;
     private ID3D11Buffer? _indexBuffer;
+    private ID3D11Buffer? _latticeVb;
+    private ID3D11Buffer? _latticeIb;
+    private int _latticeIndexCount;
+    private CubeVertex[] _latticeVerts = Array.Empty<CubeVertex>();
     private ID3D11Buffer? _cbBuffer;
     private ID3D11SamplerState? _sampler;
     private ID3D11SamplerState? _detailSampler;
     private int _indexCount;
+    private readonly D3DEffectMeshRenderer _meshRenderer = new();
+    private string _lastCheckedJson = string.Empty;
+    private bool _lastHasMods;
+    private bool _usedModThisFrame;
+
+    public bool TryGetDeformedLocalBounds(out Vector3 min, out Vector3 max)
+    {
+        if (_usedModThisFrame && _meshRenderer.HasLastLocalBounds)
+        {
+            min = _meshRenderer.LastLocalBoundsMin;
+            max = _meshRenderer.LastLocalBoundsMax;
+            return true;
+        }
+        min = default;
+        max = default;
+        return false;
+    }
 
     private const string ShaderSource = @"
 cbuffer CubeCb : register(b0)
@@ -141,28 +167,31 @@ float4 ApplyCubeLighting(
     float a = c.a;
     float3 straightSrgb = (a > 1e-5) ? (c.rgb / a) : float3(0.0, 0.0, 0.0);
     float3 albedoLinear = SrgbToLinearUnclamped(straightSrgb) * TintColor.rgb;
+    bool isUnlit = (MaterialParams.w < -0.5);
     float roughness = (MaterialParams.w > 0.5) ? MaterialParams.y : clamp(DefaultRoughness * 0.85, 0.15, 0.90);
     float metallic = (MaterialParams.w > 0.5) ? MaterialParams.x : 0.0;
     float clearcoat = (MaterialParams.w > 0.5) ? MaterialParams.z : 0.0;
 
     float2 dUv = input.UV * max(DetailParams.w, 0.001);
     float3 n = normalize(input.Norm);
-    if (DetailParams.y > 0.5)
+    if (!isUnlit && DetailParams.y > 0.5)
     {
         n = PerturbNormalCotangent(n, input.WorldPos, dUv, gNormalMap.SampleLevel(gDetailSampler, dUv, 0), DetailParams.x);
     }
-    if (DetailParams.z > 0.5)
+    if (!isUnlit && DetailParams.z > 0.5)
     {
         ApplyRoughMetalSample(gRoughMetal.SampleLevel(gDetailSampler, dUv, 0), DetailParams.z, roughness, metallic);
     }
 
     float3 litLinear;
-    if (UseSimpleLight > 0.5)
+    if (isUnlit)
+        litLinear = albedoLinear;
+    else if (UseSimpleLight > 0.5)
         litLinear = CalcSimpleLgtPbrEx(albedoLinear, n, input.WorldPos, metallic, roughness, clearcoat, LightIntensity);
     else
         litLinear = CalcDynamicLgtPbrEx(albedoLinear, n, input.WorldPos, input.Pos.xy, metallic, roughness, clearcoat);
 
-    if (EmissiveColor.w > 0.0)
+    if (EmissiveColor.w > 0.0 && (isUnlit || WbParams0.x < 0.5 || WbParams0.z < 0.5))
         litLinear += EmissiveColor.rgb * EmissiveColor.w;
 
     outAlbedoLin = albedoLinear;
@@ -371,6 +400,30 @@ void PS_Cube_DepthOnly(PSInput input)
                        ID3D11ShaderResourceView inputSrv,
                        D3DRenderContext renderContext)
     {
+        if (D3DEffectMeshRenderer.HasEnabledModifiersCached(
+                ModifierStackJson, ref _lastCheckedJson, ref _lastHasMods) &&
+            MeshModifierStack.TryDeserialize(ModifierStackJson, out var modStack))
+        {
+            _usedModThisFrame = true;
+            float texW = MathF.Max(1f, renderContext.TextureWidth);
+            float texH = MathF.Max(1f, renderContext.TextureHeight);
+            Vector3 mirrorOrigin = D3DEffectMeshRenderer.ComputeEffectMirrorOrigin(
+                texW, texH, DepthScale, renderContext.BoundsCenter, renderContext.CenterPoint3D);
+            string cacheKey = $"CUBE:{(int)texW}x{(int)texH}:{DepthScale:G5}:{ModifierStackJson}:{mirrorOrigin.X:G5},{mirrorOrigin.Y:G5},{mirrorOrigin.Z:G5}";
+            if (!_meshRenderer.IsMeshCached(cacheKey))
+            {
+                var baseMesh = D3DEffectMeshRenderer.BuildCubeMesh(texW, texH, DepthScale, faceSubdiv: 10);
+                MeshModifierStack.ApplyMirrorOrigin(modStack, mirrorOrigin);
+                var evaluated = MeshModifierEvaluator.Evaluate(baseMesh, modStack);
+                _meshRenderer.UpdateFromEditableMesh(device, ctx, evaluated, texW, texH, cacheKey);
+            }
+            _meshRenderer.DrawAll(
+                ctx, inputSrv, renderContext,
+                renderContext.AlphaThreshold, LightIntensity, 0f, Vector4.One);
+            return;
+        }
+        _usedModThisFrame = false;
+
         if (!_initialized || _vs == null || _psOpaque == null) return;
 
         float safeDepth = MathF.Abs(DepthScale) < 1e-4f ? 1e-4f : DepthScale;
@@ -420,9 +473,11 @@ void PS_Cube_DepthOnly(PSInput input)
             DepthScale = DepthScale,
             LightIntensity = LightIntensity,
             AlphaMax = alphaMax,
-            MaterialParams = hasMat
-                ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, 1f)
-                : Vector4.Zero,
+            MaterialParams = renderContext.DisableLighting
+                ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, -1f)
+                : (hasMat
+                    ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, 1f)
+                    : Vector4.Zero),
             TintColor = hasMat ? mat.TintColor : Vector4.One,
             EmissiveColor = hasMat ? mat.EmissiveColor : Vector4.Zero,
             DetailParams = hasMat
@@ -436,9 +491,20 @@ void PS_Cube_DepthOnly(PSInput input)
 
         ctx.UpdateSubresource(in cb, _cbBuffer!);
 
+        bool useLattice = Lattice is { } lat && Lattice3DSolver.HasAnyNonZeroOffset(in lat);
         ctx.IASetInputLayout(_inputLayout);
-        ctx.IASetVertexBuffer(0, _vertexBuffer!, Marshal.SizeOf<CubeVertex>(), 0);
-        ctx.IASetIndexBuffer(_indexBuffer!, Format.R16_UInt, 0);
+        if (useLattice)
+        {
+            var latVal = Lattice!.Value;
+            EnsureAndUpdateLatticeCube(ctx, device, in latVal, MathF.Max(1f, renderContext.TextureWidth), MathF.Max(1f, renderContext.TextureHeight), safeDepth);
+            ctx.IASetVertexBuffer(0, _latticeVb!, Marshal.SizeOf<CubeVertex>(), 0);
+            ctx.IASetIndexBuffer(_latticeIb!, Format.R16_UInt, 0);
+        }
+        else
+        {
+            ctx.IASetVertexBuffer(0, _vertexBuffer!, Marshal.SizeOf<CubeVertex>(), 0);
+            ctx.IASetIndexBuffer(_indexBuffer!, Format.R16_UInt, 0);
+        }
         ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
 
         ctx.VSSetShader(_vs);
@@ -451,14 +517,137 @@ void PS_Cube_DepthOnly(PSInput input)
         ctx.PSSetShaderResource(1, renderContext.NormalMapSrv!);
         ctx.PSSetShaderResource(6, renderContext.RoughnessMapSrv!);
 
-        ctx.DrawIndexed(_indexCount, 0, 0);
+        ctx.DrawIndexed(useLattice ? _latticeIndexCount : _indexCount, 0, 0);
 
         ctx.PSSetShaderResource(1, null!);
         ctx.PSSetShaderResource(6, null!);
     }
 
+    private static readonly (Vector3 v0, Vector3 v1, Vector3 v2, Vector3 v3, Vector3 n)[] CubeFaces =
+    {
+        (new(-0.5f, -0.5f, -0.5f), new( 0.5f, -0.5f, -0.5f), new(-0.5f,  0.5f, -0.5f), new( 0.5f,  0.5f, -0.5f), new(0, 0, -1)),
+        (new( 0.5f, -0.5f,  0.5f), new(-0.5f, -0.5f,  0.5f), new( 0.5f,  0.5f,  0.5f), new(-0.5f,  0.5f,  0.5f), new(0, 0, 1)),
+        (new( 0.5f, -0.5f, -0.5f), new( 0.5f, -0.5f,  0.5f), new( 0.5f,  0.5f, -0.5f), new( 0.5f,  0.5f,  0.5f), new(1, 0, 0)),
+        (new(-0.5f, -0.5f,  0.5f), new(-0.5f, -0.5f, -0.5f), new(-0.5f,  0.5f,  0.5f), new(-0.5f,  0.5f, -0.5f), new(-1, 0, 0)),
+        (new(-0.5f, -0.5f,  0.5f), new( 0.5f, -0.5f,  0.5f), new(-0.5f, -0.5f, -0.5f), new( 0.5f, -0.5f, -0.5f), new(0, -1, 0)),
+        (new(-0.5f,  0.5f, -0.5f), new( 0.5f,  0.5f, -0.5f), new(-0.5f,  0.5f,  0.5f), new( 0.5f,  0.5f,  0.5f), new(0, 1, 0)),
+    };
+
+    private unsafe void EnsureAndUpdateLatticeCube(
+        ID3D11DeviceContext ctx,
+        ID3D11Device device,
+        in Lattice3DData lat,
+        float texW,
+        float texH,
+        float safeDepth)
+    {
+        const int Subdiv = 10;
+        const int Row = Subdiv + 1;
+        const int VertsPerFace = Row * Row;
+        int totalVerts = 6 * VertsPerFace;
+        int vertStride = Marshal.SizeOf<CubeVertex>();
+
+        if (_latticeVb == null || _latticeIb == null)
+        {
+            _latticeVerts = new CubeVertex[totalVerts];
+            _latticeVb = device.CreateBuffer(new BufferDescription(
+                vertStride * totalVerts, BindFlags.VertexBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write));
+
+            var indices = new ushort[6 * Subdiv * Subdiv * 6];
+            int k = 0;
+            for (int f = 0; f < 6; f++)
+            {
+                int fBase = f * VertsPerFace;
+                for (int y = 0; y < Subdiv; y++)
+                {
+                    int r0 = fBase + y * Row;
+                    int r1 = fBase + (y + 1) * Row;
+                    for (int x = 0; x < Subdiv; x++)
+                    {
+                        indices[k++] = (ushort)(r0 + x);
+                        indices[k++] = (ushort)(r0 + x + 1);
+                        indices[k++] = (ushort)(r1 + x);
+                        indices[k++] = (ushort)(r0 + x + 1);
+                        indices[k++] = (ushort)(r1 + x + 1);
+                        indices[k++] = (ushort)(r1 + x);
+                    }
+                }
+            }
+            _latticeIndexCount = indices.Length;
+            fixed (ushort* pi = indices)
+            {
+                _latticeIb = device.CreateBuffer(
+                    new BufferDescription(sizeof(ushort) * indices.Length, BindFlags.IndexBuffer),
+                    new SubresourceData((IntPtr)pi, sizeof(ushort) * indices.Length));
+            }
+        }
+
+        static Vector3 EvalFacePos(in Lattice3DData lattice, in Vector3 v0, in Vector3 v1, in Vector3 v2, in Vector3 v3, float s, float t)
+        {
+            Vector3 p0 = Vector3.Lerp(Vector3.Lerp(v0, v1, s), Vector3.Lerp(v2, v3, s), t);
+            Vector3 d = Lattice3DSolver.EvaluateDisplacementFraction(in lattice, p0.X + 0.5f, p0.Y + 0.5f, p0.Z + 0.5f);
+            return p0 + d;
+        }
+
+        const float Eps = 0.02f;
+        float absDepth = MathF.Max(1f, MathF.Abs(safeDepth));
+        for (int f = 0; f < 6; f++)
+        {
+            var (v0, v1, v2, v3, baseN) = CubeFaces[f];
+            int fBase = f * VertsPerFace;
+            for (int iy = 0; iy < Row; iy++)
+            {
+                float t = (float)iy / Subdiv;
+                float t0 = MathF.Max(0f, t - Eps), t1 = MathF.Min(1f, t + Eps);
+                for (int ix = 0; ix < Row; ix++)
+                {
+                    float s = (float)ix / Subdiv;
+                    float s0 = MathF.Max(0f, s - Eps), s1 = MathF.Min(1f, s + Eps);
+
+                    Vector3 p = EvalFacePos(in lat, in v0, in v1, in v2, in v3, s, t);
+                    Vector3 ps0 = EvalFacePos(in lat, in v0, in v1, in v2, in v3, s0, t);
+                    Vector3 ps1 = EvalFacePos(in lat, in v0, in v1, in v2, in v3, s1, t);
+                    Vector3 pt0 = EvalFacePos(in lat, in v0, in v1, in v2, in v3, s, t0);
+                    Vector3 pt1 = EvalFacePos(in lat, in v0, in v1, in v2, in v3, s, t1);
+
+                    Vector3 dpds = new((ps1.X - ps0.X) * texW, (ps1.Y - ps0.Y) * texH, (ps1.Z - ps0.Z) * safeDepth);
+                    Vector3 dpdt = new((pt1.X - pt0.X) * texW, (pt1.Y - pt0.Y) * texH, (pt1.Z - pt0.Z) * safeDepth);
+                    Vector3 nPix = Vector3.Cross(dpdt, dpds);
+                    Vector3 norm = baseN;
+                    if (nPix.LengthSquared() > 1e-10f)
+                    {
+                        Vector3 scaled = new(nPix.X * texW, nPix.Y * texH, nPix.Z * absDepth);
+                        if (scaled.LengthSquared() > 1e-12f)
+                            norm = Vector3.Normalize(scaled);
+                    }
+
+                    _latticeVerts[fBase + iy * Row + ix] = new CubeVertex
+                    {
+                        Position = p,
+                        TexCoord = new Vector2(s, t),
+                        Normal = norm,
+                    };
+                }
+            }
+        }
+
+        ctx.Map(_latticeVb!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None, out var mapped);
+        try
+        {
+            var src = MemoryMarshal.AsBytes(_latticeVerts.AsSpan());
+            var dst = new Span<byte>(mapped.DataPointer.ToPointer(), src.Length);
+            src.CopyTo(dst);
+        }
+        finally
+        {
+            ctx.Unmap(_latticeVb!, 0);
+        }
+    }
+
     public void Dispose()
     {
+        _meshRenderer.Dispose();
+        _usedModThisFrame = false;
         _vs?.Dispose(); _vs = null;
         _psOpaque?.Dispose(); _psOpaque = null;
         _psSemiTrans?.Dispose(); _psSemiTrans = null;
@@ -467,6 +656,8 @@ void PS_Cube_DepthOnly(PSInput input)
         _inputLayout?.Dispose(); _inputLayout = null;
         _vertexBuffer?.Dispose(); _vertexBuffer = null;
         _indexBuffer?.Dispose(); _indexBuffer = null;
+        _latticeVb?.Dispose(); _latticeVb = null;
+        _latticeIb?.Dispose(); _latticeIb = null;
         _cbBuffer?.Dispose(); _cbBuffer = null;
         _sampler?.Dispose(); _sampler = null;
         _detailSampler?.Dispose(); _detailSampler = null;

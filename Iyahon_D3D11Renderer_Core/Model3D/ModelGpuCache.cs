@@ -18,6 +18,8 @@ internal sealed class CachedGpuModel : IDisposable
     private readonly int[]? _partMaterialIndices;
     private bool _disposed;
 
+    private static long s_nextGeometryUniqueId;
+    public long GeometryUniqueId { get; } = System.Threading.Interlocked.Increment(ref s_nextGeometryUniqueId);
     public IntPtr DevicePtr { get; }
     public ID3D11Buffer VertexBuffer { get; }
     public ID3D11Buffer IndexBuffer { get; }
@@ -25,6 +27,10 @@ internal sealed class CachedGpuModel : IDisposable
     public Vector3 BoundsMin { get; }
     public Vector3 BoundsMax { get; }
     public Vector3[]? BoundingSupportPoints { get; init; }
+    public Matrix4x4? GeometryNodesCameraOverride { get; set; }
+    public bool HasRefBounds { get; init; }
+    public Vector3 RefBoundsMin { get; init; }
+    public Vector3 RefBoundsMax { get; init; }
     public Vector3 ModelCenter { get; }
     public float ModelScale { get; }
     public int IndexCount { get; }
@@ -109,6 +115,137 @@ internal sealed class CachedGpuModel : IDisposable
     private readonly object _smoothNormalLock = new();
     internal Vector3[]? CpuPositions;
     internal Vector3[]? CpuNormals;
+    internal ModelVertex[]? CpuVertices;
+    internal uint[]? CpuIndices;
+    public ShapeKeys.ShapeKeyData[]? ShapeKeys { get; init; }
+    public Rigging.SkeletonData? Skeleton { get; init; }
+
+    private ID3D11Buffer? _skinBaseVertsBuf;
+    private ID3D11ShaderResourceView? _skinBaseVertsSrv;
+    private ID3D11Buffer? _skinWeightsBuf;
+    private ID3D11ShaderResourceView? _skinWeightsSrv;
+    private readonly object _skinGpuLock = new();
+
+    public unsafe bool GetOrCreateBaseVertsSrv(
+        ID3D11Device? device,
+        out ID3D11ShaderResourceView? baseVertsSrv)
+    {
+        baseVertsSrv = null;
+        if (_disposed || device == null || CpuVertices == null || CpuVertices.Length == 0)
+            return false;
+
+        if (_skinBaseVertsSrv != null && _skinBaseVertsSrv.NativePointer != IntPtr.Zero)
+        {
+            baseVertsSrv = _skinBaseVertsSrv;
+            return true;
+        }
+
+        lock (_skinGpuLock)
+        {
+            if (_disposed) return false;
+            if (_skinBaseVertsSrv != null && _skinBaseVertsSrv.NativePointer != IntPtr.Zero)
+            {
+                baseVertsSrv = _skinBaseVertsSrv;
+                return true;
+            }
+
+            try
+            {
+                int vCount = CpuVertices.Length;
+                int vStride = System.Runtime.InteropServices.Marshal.SizeOf<ModelVertex>();
+                fixed (ModelVertex* vPtr = CpuVertices)
+                {
+                    _skinBaseVertsBuf = device.CreateBuffer(new BufferDescription
+                    {
+                        ByteWidth = vCount * vStride,
+                        BindFlags = BindFlags.ShaderResource,
+                        Usage = ResourceUsage.Immutable,
+                        MiscFlags = Vortice.Direct3D11.ResourceOptionFlags.BufferStructured,
+                        StructureByteStride = vStride,
+                    }, new SubresourceData(vPtr, vCount * vStride));
+                }
+                _skinBaseVertsSrv = device.CreateShaderResourceView(_skinBaseVertsBuf, new ShaderResourceViewDescription
+                {
+                    Format = Vortice.DXGI.Format.Unknown,
+                    ViewDimension = Vortice.Direct3D.ShaderResourceViewDimension.Buffer,
+                    Buffer = new BufferShaderResourceView { FirstElement = 0, NumElements = vCount },
+                });
+                baseVertsSrv = _skinBaseVertsSrv;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModelLoadHelper.Log($"Base verts GPU SRV creation failed: {ex.Message}");
+                try { _skinBaseVertsSrv?.Dispose(); _skinBaseVertsSrv = null; } catch { }
+                try { _skinBaseVertsBuf?.Dispose(); _skinBaseVertsBuf = null; } catch { }
+                return false;
+            }
+        }
+    }
+
+    public unsafe bool GetOrCreateSkinGpuResources(
+        ID3D11Device? device,
+        out ID3D11ShaderResourceView? baseVertsSrv,
+        out ID3D11ShaderResourceView? skinWeightsSrv)
+    {
+        baseVertsSrv = null;
+        skinWeightsSrv = null;
+        if (_disposed || device == null || CpuVertices == null || CpuVertices.Length == 0 ||
+            Skeleton?.VertexWeights == null || Skeleton.VertexWeights.Length != CpuVertices.Length)
+            return false;
+
+        if (!GetOrCreateBaseVertsSrv(device, out baseVertsSrv) || baseVertsSrv == null)
+            return false;
+
+        if (_skinWeightsSrv != null && _skinWeightsSrv.NativePointer != IntPtr.Zero)
+        {
+            skinWeightsSrv = _skinWeightsSrv;
+            return true;
+        }
+
+        lock (_skinGpuLock)
+        {
+            if (_disposed) return false;
+            if (_skinWeightsSrv != null && _skinWeightsSrv.NativePointer != IntPtr.Zero)
+            {
+                skinWeightsSrv = _skinWeightsSrv;
+                return true;
+            }
+
+            try
+            {
+                int vCount = CpuVertices.Length;
+                int wStride = System.Runtime.InteropServices.Marshal.SizeOf<Rigging.VertexSkinData>();
+                fixed (Rigging.VertexSkinData* wPtr = Skeleton.VertexWeights)
+                {
+                    _skinWeightsBuf = device.CreateBuffer(new BufferDescription
+                    {
+                        ByteWidth = vCount * wStride,
+                        BindFlags = BindFlags.ShaderResource,
+                        Usage = ResourceUsage.Immutable,
+                        MiscFlags = Vortice.Direct3D11.ResourceOptionFlags.BufferStructured,
+                        StructureByteStride = wStride,
+                    }, new SubresourceData(wPtr, vCount * wStride));
+                }
+                _skinWeightsSrv = device.CreateShaderResourceView(_skinWeightsBuf, new ShaderResourceViewDescription
+                {
+                    Format = Vortice.DXGI.Format.Unknown,
+                    ViewDimension = Vortice.Direct3D.ShaderResourceViewDimension.Buffer,
+                    Buffer = new BufferShaderResourceView { FirstElement = 0, NumElements = vCount },
+                });
+
+                skinWeightsSrv = _skinWeightsSrv;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModelLoadHelper.Log($"Skin GPU SRV creation failed: {ex.Message}");
+                try { _skinWeightsSrv?.Dispose(); _skinWeightsSrv = null; } catch { }
+                try { _skinWeightsBuf?.Dispose(); _skinWeightsBuf = null; } catch { }
+                return false;
+            }
+        }
+    }
 
     public ID3D11Buffer? GetOrCreateSmoothNormalBuffer(ID3D11Device? device, ID3D11DeviceContext? ctx = null)
     {
@@ -156,9 +293,14 @@ internal sealed class CachedGpuModel : IDisposable
             BoundsMin = BoundsMin,
             BoundsMax = BoundsMax,
             BoundingSupportPoints = BoundingSupportPoints,
+            HasRefBounds = HasRefBounds,
+            RefBoundsMin = RefBoundsMin,
+            RefBoundsMax = RefBoundsMax,
             ModelCenter = ModelCenter,
             ModelScale = ModelScale,
             IndexCount = IndexCount,
+            CpuVertices = CpuVertices,
+            CpuIndices = CpuIndices,
             NormalizeSize = normalizeSize,
             GroundToOrigin = groundToOrigin,
             UnitScale = unitScale,
@@ -171,6 +313,7 @@ internal sealed class CachedGpuModel : IDisposable
             EmissiveMultiplier = emissiveMultiplier,
             CullBackface = cullBackface,
             SmoothNormalBuffer = _smoothNormalBuffer,
+            GeometryUniqueId = GeometryUniqueId,
         };
     }
 
@@ -202,6 +345,10 @@ internal sealed class CachedGpuModel : IDisposable
         }
         _ownedTextures.Clear();
 
+        try { _skinBaseVertsSrv?.Dispose(); _skinBaseVertsSrv = null; } catch { }
+        try { _skinBaseVertsBuf?.Dispose(); _skinBaseVertsBuf = null; } catch { }
+        try { _skinWeightsSrv?.Dispose(); _skinWeightsSrv = null; } catch { }
+        try { _skinWeightsBuf?.Dispose(); _skinWeightsBuf = null; } catch { }
         try { _smoothNormalBuffer?.Dispose(); _smoothNormalBuffer = null; } catch { }
         try { IndexBuffer.Dispose(); } catch { }
         try { VertexBuffer.Dispose(); } catch { }
@@ -233,6 +380,26 @@ internal static class ModelGpuCache
         string SceneTargetsKey,
         int MaxTextureSize);
 
+    private sealed class ParsedModelCacheEntry
+    {
+        public string PathLower = string.Empty;
+        public long WriteTicks;
+        public long FileLength;
+        public long LastStatTickMs;
+        public ParsedModel Parsed = null!;
+        public Viewport3D.Modeling.EditableMesh? BaseEditable;
+    }
+
+    private sealed class FileStatEntry
+    {
+        public string FullLower = string.Empty;
+        public long WriteTicks;
+        public long FileLength;
+        public long LastStatTickMs;
+    }
+
+    private const long FileStatCacheTtlMs = 1000;
+
     private const int MaxEmbeddedModelsPerDevice = 32;
     private const int MaxProceduralModelsPerDevice = 32;
     private const int MaxParsedModels = 6;
@@ -242,7 +409,8 @@ internal static class ModelGpuCache
     private static readonly List<(CacheKey Key, CachedGpuModel Model)> s_lru = new();
     private static readonly List<(EmbeddedCacheKey Key, string Data, CachedGpuModel Model)> s_embeddedLru = new();
     private static readonly List<(IntPtr DevicePtr, string Key, CachedGpuModel Model)> s_proceduralLru = new();
-    private static readonly List<(string PathLower, long WriteTicks, long FileLength, ParsedModel Parsed, Viewport3D.Modeling.EditableMesh BaseEditable)> s_parsedModelLru = new();
+    private static readonly List<ParsedModelCacheEntry> s_parsedModelLru = new();
+    private static readonly Dictionary<string, FileStatEntry> s_fileStatCache = new(StringComparer.Ordinal);
     private static readonly List<(ModifiedCacheKey Key, string? EmbeddedData, CachedGpuModel Model)> s_modifiedLru = new();
 
     static ModelGpuCache()
@@ -350,8 +518,11 @@ internal static class ModelGpuCache
                     Transmission = p.Transmission,
                     Ior = p.Ior > 0f ? p.Ior : 1.5f,
                     ForceOpaque = p.ForceOpaque,
+                    AlphaCutoff = p.AlphaCutoff,
                     CullBackface = p.CullBackface,
                     DisableShadow = !p.CastShadow,
+                    PartName = p.Name,
+                    PartGroupName = p.GroupName,
                 };
             }
 
@@ -374,6 +545,11 @@ internal static class ModelGpuCache
                 unsortedParts)
             {
                 BoundingSupportPoints = ComputeBoundingSupportPoints(parsed),
+                HasRefBounds = parsed.HasRefBounds,
+                RefBoundsMin = parsed.RefBoundsMin,
+                RefBoundsMax = parsed.RefBoundsMax,
+                CpuVertices = parsed.Vertices,
+                CpuIndices = parsed.Indices,
             };
         }
         catch (Exception ex)
@@ -410,6 +586,72 @@ internal static class ModelGpuCache
         }
     }
 
+    private static string NormalizePathKey(string filePath)
+    {
+        string trimmed = filePath.Trim();
+        try
+        {
+            return Path.GetFullPath(trimmed).ToLowerInvariant();
+        }
+        catch
+        {
+            return trimmed.ToLowerInvariant();
+        }
+    }
+
+    private static bool TryResolveFileStatCached(string filePath, out string fullLower, out long writeTicks, out long fileLength)
+    {
+        fullLower = string.Empty;
+        writeTicks = 0;
+        fileLength = 0;
+        if (string.IsNullOrWhiteSpace(filePath)) return false;
+
+        string rawKey = filePath.Trim().ToLowerInvariant();
+        long now = Environment.TickCount64;
+        lock (s_lock)
+        {
+            if (s_fileStatCache.TryGetValue(rawKey, out var cached) &&
+                (now - cached.LastStatTickMs) < FileStatCacheTtlMs)
+            {
+                fullLower = cached.FullLower;
+                writeTicks = cached.WriteTicks;
+                fileLength = cached.FileLength;
+                return true;
+            }
+        }
+
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists)
+            {
+                lock (s_lock) s_fileStatCache.Remove(rawKey);
+                return false;
+            }
+            fullLower = info.FullName.ToLowerInvariant();
+            writeTicks = info.LastWriteTimeUtc.Ticks;
+            fileLength = info.Length;
+        }
+        catch
+        {
+            return false;
+        }
+
+        lock (s_lock)
+        {
+            if (s_fileStatCache.Count > 256)
+                s_fileStatCache.Clear();
+            s_fileStatCache[rawKey] = new FileStatEntry
+            {
+                FullLower = fullLower,
+                WriteTicks = writeTicks,
+                FileLength = fileLength,
+                LastStatTickMs = now,
+            };
+        }
+        return true;
+    }
+
     public static CachedGpuModel? GetOrLoad(
         ID3D11Device? device,
         ID3D11DeviceContext? ctx,
@@ -419,22 +661,10 @@ internal static class ModelGpuCache
         if (device == null || ctx == null || string.IsNullOrWhiteSpace(filePath))
             return null;
 
-        CacheKey key;
-        try
-        {
-            var info = new FileInfo(filePath);
-            if (!info.Exists) return null;
-            key = new CacheKey(
-                device.NativePointer,
-                info.FullName.ToLowerInvariant(),
-                info.LastWriteTimeUtc.Ticks,
-                info.Length,
-                maxTextureSize);
-        }
-        catch
-        {
+        if (!TryResolveFileStatCached(filePath, out string fullLower, out long writeTicks, out long fileLength))
             return null;
-        }
+
+        var key = new CacheKey(device.NativePointer, fullLower, writeTicks, fileLength, maxTextureSize);
 
         lock (s_lock)
         {
@@ -571,14 +801,10 @@ internal static class ModelGpuCache
             return null;
 
         var parsed = editable.ToParsedModel();
-        if (!string.IsNullOrWhiteSpace(baseFilePath))
-        {
-            var baseParsed = ModelParserDispatcher.Parse(baseFilePath);
-            if (baseParsed != null)
-            {
-                CopyPartTexturesFromTemplate(parsed, baseParsed);
-            }
-        }
+        ParsedModel? baseParsed = !string.IsNullOrWhiteSpace(baseFilePath)
+            ? ModelParserDispatcher.Parse(baseFilePath)
+            : null;
+        CopyPartTexturesFromTemplate(parsed, baseParsed);
 
         var uploaded = UploadToGpu(device, ctx, parsed, maxTextureSize, evalTime);
         if (uploaded == null)
@@ -623,77 +849,317 @@ internal static class ModelGpuCache
         out ParsedModel? parsed,
         out Viewport3D.Modeling.EditableMesh? baseEditable,
         out string fileKey)
+        => TryGetParsedModelCached(filePath, needEditableMesh: true, out parsed, out baseEditable, out fileKey);
+
+    private static bool TryGetParsedModelCached(
+        string? filePath,
+        bool needEditableMesh,
+        out ParsedModel? parsed,
+        out Viewport3D.Modeling.EditableMesh? baseEditable,
+        out string fileKey)
     {
         parsed = null;
         baseEditable = null;
         fileKey = string.Empty;
         if (string.IsNullOrWhiteSpace(filePath)) return false;
 
-        string fullLower;
-        long writeTicks;
-        long fileLength;
-        try
-        {
-            var info = new FileInfo(filePath);
-            if (!info.Exists) return false;
-            fullLower = info.FullName.ToLowerInvariant();
-            writeTicks = info.LastWriteTimeUtc.Ticks;
-            fileLength = info.Length;
-            fileKey = $"{fullLower}:{writeTicks}:{fileLength}";
-        }
-        catch
-        {
-            return false;
-        }
+        string normKey = NormalizePathKey(filePath);
+        long now = Environment.TickCount64;
+        ParsedModelCacheEntry? hitEntry = null;
+        Viewport3D.Modeling.EditableMesh? editTemplate = null;
 
         lock (s_lock)
         {
-            for (int i = 0; i < s_parsedModelLru.Count; i++)
+            for (int i = s_parsedModelLru.Count - 1; i >= 0; i--)
             {
                 var e = s_parsedModelLru[i];
-                if (e.WriteTicks == writeTicks && e.FileLength == fileLength &&
-                    string.Equals(e.PathLower, fullLower, StringComparison.Ordinal))
+                if (string.Equals(e.PathLower, normKey, StringComparison.Ordinal) &&
+                    (now - e.LastStatTickMs) < FileStatCacheTtlMs)
                 {
                     s_parsedModelLru.RemoveAt(i);
                     s_parsedModelLru.Add(e);
-                    parsed = e.Parsed;
-                    baseEditable = e.BaseEditable.Clone();
-                    return true;
+                    hitEntry = e;
+                    editTemplate = e.BaseEditable;
+                    break;
                 }
             }
+        }
+
+        string fullLower = normKey;
+        long writeTicks = 0;
+        long fileLength = 0;
+
+        if (hitEntry == null)
+        {
+            if (!TryResolveFileStatCached(filePath, out fullLower, out writeTicks, out fileLength))
+                return false;
+
+            lock (s_lock)
+            {
+                for (int i = s_parsedModelLru.Count - 1; i >= 0; i--)
+                {
+                    var e = s_parsedModelLru[i];
+                    if (e.WriteTicks == writeTicks && e.FileLength == fileLength &&
+                        string.Equals(e.PathLower, fullLower, StringComparison.Ordinal))
+                    {
+                        e.LastStatTickMs = now;
+                        s_parsedModelLru.RemoveAt(i);
+                        s_parsedModelLru.Add(e);
+                        hitEntry = e;
+                        editTemplate = e.BaseEditable;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (hitEntry != null)
+        {
+            parsed = hitEntry.Parsed;
+            fileKey = $"{hitEntry.PathLower}:{hitEntry.WriteTicks}:{hitEntry.FileLength}";
+            if (!needEditableMesh)
+                return true;
+
+            if (editTemplate == null)
+            {
+                editTemplate = Viewport3D.Modeling.EditableMesh.FromParsedModel(hitEntry.Parsed);
+                editTemplate.SourceFilePath = filePath;
+                lock (s_lock)
+                {
+                    if (hitEntry.BaseEditable == null)
+                        hitEntry.BaseEditable = editTemplate;
+                    else
+                        editTemplate = hitEntry.BaseEditable;
+                }
+            }
+            baseEditable = editTemplate.Clone();
+            return true;
         }
 
         var newlyParsed = ModelParserDispatcher.Parse(fullLower);
         if (newlyParsed == null || newlyParsed.Vertices.Length == 0 || newlyParsed.Indices.Length < 3)
             return false;
 
-        var newlyEdit = Viewport3D.Modeling.EditableMesh.FromParsedModel(newlyParsed);
-        newlyEdit.SourceFilePath = filePath;
+        Viewport3D.Modeling.EditableMesh? newlyEdit = null;
+        if (needEditableMesh)
+        {
+            newlyEdit = Viewport3D.Modeling.EditableMesh.FromParsedModel(newlyParsed);
+            newlyEdit.SourceFilePath = filePath;
+        }
 
+        ParsedModelCacheEntry? finalEntry = null;
+        Viewport3D.Modeling.EditableMesh? finalTemplate = null;
         lock (s_lock)
         {
-            for (int i = 0; i < s_parsedModelLru.Count; i++)
+            for (int i = s_parsedModelLru.Count - 1; i >= 0; i--)
             {
                 var e = s_parsedModelLru[i];
                 if (e.WriteTicks == writeTicks && e.FileLength == fileLength &&
                     string.Equals(e.PathLower, fullLower, StringComparison.Ordinal))
                 {
+                    e.LastStatTickMs = now;
+                    if (e.BaseEditable == null && newlyEdit != null)
+                        e.BaseEditable = newlyEdit;
                     s_parsedModelLru.RemoveAt(i);
                     s_parsedModelLru.Add(e);
-                    parsed = e.Parsed;
-                    baseEditable = e.BaseEditable.Clone();
-                    return true;
+                    finalEntry = e;
+                    finalTemplate = e.BaseEditable;
+                    break;
                 }
             }
 
-            s_parsedModelLru.Add((fullLower, writeTicks, fileLength, newlyParsed, newlyEdit));
-            while (s_parsedModelLru.Count > MaxParsedModels)
-                s_parsedModelLru.RemoveAt(0);
+            if (finalEntry == null)
+            {
+                finalEntry = new ParsedModelCacheEntry
+                {
+                    PathLower = fullLower,
+                    WriteTicks = writeTicks,
+                    FileLength = fileLength,
+                    LastStatTickMs = now,
+                    Parsed = newlyParsed,
+                    BaseEditable = newlyEdit,
+                };
+                finalTemplate = newlyEdit;
+                s_parsedModelLru.Add(finalEntry);
+                while (s_parsedModelLru.Count > MaxParsedModels)
+                    s_parsedModelLru.RemoveAt(0);
+            }
         }
 
-        parsed = newlyParsed;
-        baseEditable = newlyEdit.Clone();
+        parsed = finalEntry.Parsed;
+        fileKey = $"{finalEntry.PathLower}:{finalEntry.WriteTicks}:{finalEntry.FileLength}";
+        if (needEditableMesh)
+        {
+            if (finalTemplate == null)
+            {
+                finalTemplate = Viewport3D.Modeling.EditableMesh.FromParsedModel(finalEntry.Parsed);
+                finalTemplate.SourceFilePath = filePath;
+                lock (s_lock)
+                {
+                    if (finalEntry.BaseEditable == null)
+                        finalEntry.BaseEditable = finalTemplate;
+                    else
+                        finalTemplate = finalEntry.BaseEditable;
+                }
+            }
+            baseEditable = finalTemplate.Clone();
+        }
         return true;
+    }
+
+    internal static bool TryGetParsedModelOnly(string? filePath, out ParsedModel? parsed)
+    {
+        parsed = null;
+        if (string.IsNullOrWhiteSpace(filePath)) return false;
+        return TryGetParsedModelCached(filePath, needEditableMesh: false, out parsed, out _, out _);
+    }
+
+    internal static IReadOnlyList<(string PartKey, int TriCount, int MaterialCount)>? TryGetLoadedPartSummary(
+        string? filePath,
+        bool allowDiskParse = false)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return null;
+        string normKey = NormalizePathKey(filePath);
+
+        ObjPartRenderInfo[]? loadedParts = null;
+        lock (s_lock)
+        {
+            for (int i = s_lru.Count - 1; i >= 0; i--)
+            {
+                var e = s_lru[i];
+                if (!e.Model.IsDisposed && string.Equals(e.Key.Path, normKey, StringComparison.Ordinal))
+                {
+                    loadedParts = e.Model.UnsortedParts;
+                    break;
+                }
+            }
+        }
+
+        if (loadedParts != null)
+        {
+            var map = new Dictionary<string, (int Tris, int Mats)>(StringComparer.Ordinal);
+            var order = new List<string>();
+            for (int i = 0; i < loadedParts.Length; i++)
+            {
+                ref readonly var p = ref loadedParts[i];
+                string pk = ModelPartVisibilityStore.ResolvePartKey(p.PartGroupName, p.PartName, i);
+                int tris = Math.Max(0, p.IndexCount / 3);
+                if (!map.TryGetValue(pk, out var acc))
+                {
+                    order.Add(pk);
+                    map[pk] = (tris, 1);
+                }
+                else
+                {
+                    map[pk] = (acc.Tris + tris, acc.Mats + 1);
+                }
+            }
+            var res = new List<(string, int, int)>(order.Count);
+            for (int i = 0; i < order.Count; i++)
+            {
+                var k = order[i];
+                var v = map[k];
+                res.Add((k, v.Tris, v.Mats));
+            }
+            return res;
+        }
+
+        ParsedModel? parsed = null;
+        lock (s_lock)
+        {
+            for (int i = s_parsedModelLru.Count - 1; i >= 0; i--)
+            {
+                var e = s_parsedModelLru[i];
+                if (string.Equals(e.PathLower, normKey, StringComparison.Ordinal))
+                {
+                    parsed = e.Parsed;
+                    break;
+                }
+            }
+        }
+
+        if (parsed == null && allowDiskParse)
+            TryGetParsedModelOnly(filePath, out parsed);
+
+        if (parsed == null)
+            return null;
+
+        var pMap = new Dictionary<string, (int Tris, int Mats)>(StringComparer.Ordinal);
+        var pOrder = new List<string>();
+        for (int i = 0; i < parsed.Parts.Count; i++)
+        {
+            var p = parsed.Parts[i];
+            string pk = ModelPartVisibilityStore.ResolvePartKey(p.GroupName, p.Name, i);
+            int tris = Math.Max(0, p.IndexCount / 3);
+            if (!pMap.TryGetValue(pk, out var acc))
+            {
+                pOrder.Add(pk);
+                pMap[pk] = (tris, 1);
+            }
+            else
+            {
+                pMap[pk] = (acc.Tris + tris, acc.Mats + 1);
+            }
+        }
+        var pRes = new List<(string, int, int)>(pOrder.Count);
+        for (int i = 0; i < pOrder.Count; i++)
+        {
+            var k = pOrder[i];
+            var v = pMap[k];
+            pRes.Add((k, v.Tris, v.Mats));
+        }
+        return pRes;
+    }
+
+    private static bool TryFindLoadedGpuModelMetadata(
+        string filePath,
+        out ShapeKeys.ShapeKeyData[]? shapeKeys,
+        out Rigging.SkeletonData? skeleton)
+    {
+        shapeKeys = null;
+        skeleton = null;
+        string normKey = NormalizePathKey(filePath);
+        lock (s_lock)
+        {
+            for (int i = s_lru.Count - 1; i >= 0; i--)
+            {
+                var entry = s_lru[i];
+                if (!entry.Model.IsDisposed && string.Equals(entry.Key.Path, normKey, StringComparison.Ordinal))
+                {
+                    shapeKeys = entry.Model.ShapeKeys;
+                    skeleton = entry.Model.Skeleton;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static ShapeKeys.ShapeKeyData[] GetAvailableShapeKeys(string? filePath, string? customShapeKeysData)
+    {
+        ShapeKeys.ShapeKeyData[]? baseKeys = null;
+        if (!string.IsNullOrWhiteSpace(filePath))
+        {
+            if (TryFindLoadedGpuModelMetadata(filePath, out var loadedKeys, out _))
+                baseKeys = loadedKeys;
+            else if (TryGetParsedModelCached(filePath, needEditableMesh: false, out var parsed, out _, out _))
+                baseKeys = parsed?.ShapeKeys;
+        }
+
+        var custom = string.IsNullOrWhiteSpace(customShapeKeysData)
+            ? null
+            : ShapeKeys.CustomShapeKeyStore.Deserialize(customShapeKeysData);
+        return ShapeKeys.CustomShapeKeyStore.MergeWithBase(baseKeys, custom);
+    }
+
+    public static Rigging.SkeletonData? GetSkeleton(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return null;
+        if (TryFindLoadedGpuModelMetadata(filePath, out _, out var loadedSkel))
+            return loadedSkel;
+        if (TryGetParsedModelCached(filePath, needEditableMesh: false, out var parsed, out _, out _))
+            return parsed?.Skeleton;
+        return null;
     }
 
     internal static Viewport3D.Modeling.EditableMesh? GetOrLoadBaseEditableMesh(
@@ -704,7 +1170,7 @@ internal static class ModelGpuCache
     {
         textureTemplate = null;
         if (!string.IsNullOrWhiteSpace(filePath))
-            TryGetParsedModelCached(filePath, out textureTemplate, out _, out _);
+            TryGetParsedModelCached(filePath, needEditableMesh: false, out textureTemplate, out _, out _);
 
         if (!string.IsNullOrWhiteSpace(embeddedMeshData) &&
             Viewport3D.Modeling.EditableMesh.TryDeserialize(embeddedMeshData, out var embMesh) &&
@@ -718,7 +1184,7 @@ internal static class ModelGpuCache
             return proceduralFactory();
 
         if (!string.IsNullOrWhiteSpace(filePath) &&
-            TryGetParsedModelCached(filePath, out textureTemplate, out var fileEdit, out _))
+            TryGetParsedModelCached(filePath, needEditableMesh: true, out textureTemplate, out var fileEdit, out _))
             return fileEdit;
 
         return null;
@@ -778,7 +1244,14 @@ internal static class ModelGpuCache
             return null;
         }
 
-        string modKey = modStack.ComputeEnabledContentKey();
+        if (modStack.HasSceneDependentEnabledModifiers)
+        {
+            sceneCtx ??= new Viewport3D.Modifiers.SceneModifierContext();
+            sceneCtx.Device ??= device;
+            sceneCtx.DeviceContext ??= ctx;
+        }
+
+        string modKey = modStack.ComputeEnabledContentKey(evalTime);
         string sceneKey = (sceneCtx != null && modStack.HasSceneDependentEnabledModifiers)
             ? sceneCtx.ComputeSceneTargetsCacheKey(modStack, selfLayer, selfModelToWorld)
             : string.Empty;
@@ -826,6 +1299,10 @@ internal static class ModelGpuCache
                     }
                 }
             }
+            if (sceneCtx != null && hitModel.GeometryNodesCameraOverride is { } cachedCam && sceneCtx.CameraOverrideMatrix == null)
+            {
+                sceneCtx.CameraOverrideMatrix = cachedCam;
+            }
             return hitModel;
         }
 
@@ -833,14 +1310,15 @@ internal static class ModelGpuCache
         if (baseMesh == null) return null;
 
         var evalMesh = Viewport3D.Modifiers.MeshModifierEvaluator.Evaluate(
-            baseMesh, modStack, sceneCtx, selfLayer, selfModelToWorld);
+            baseMesh, modStack, sceneCtx, selfLayer, selfModelToWorld, null, evalTime);
 
         var parsed = evalMesh.ToParsedModel();
-        if (textureTemplate != null)
-            CopyPartTexturesFromTemplate(parsed, textureTemplate);
+        CopyPartTexturesFromTemplate(parsed, textureTemplate);
 
         var uploaded = UploadToGpu(device, ctx, parsed, maxTextureSize, evalTime);
         if (uploaded == null) return null;
+
+        uploaded.GeometryNodesCameraOverride = sceneCtx?.CameraOverrideMatrix;
 
         if (HasAnyTimeDependency(evalMesh))
         {
@@ -951,8 +1429,11 @@ internal static class ModelGpuCache
                     Ior = p.Ior > 0f ? p.Ior : 1.5f,
                     TransmissionTexture = donor is { } dtr ? dtr.TransmissionTexture : null,
                     ForceOpaque = p.ForceOpaque,
+                    AlphaCutoff = p.AlphaCutoff,
                     CullBackface = p.CullBackface,
                     DisableShadow = !p.CastShadow,
+                    PartName = p.Name,
+                    PartGroupName = p.GroupName,
                 };
                 ApplyNodeGraphToPart(device, ctx, p.NodeGraph, ref info, nodeResolutionOverride, evalTime, pinnedNodeResources);
                 gpuParts[i] = info;
@@ -981,7 +1462,12 @@ internal static class ModelGpuCache
             {
                 CpuPositions = cpuPos,
                 CpuNormals = cpuNorm,
+                CpuVertices = parsed.Vertices,
+                CpuIndices = parsed.Indices,
                 BoundingSupportPoints = ComputeBoundingSupportPoints(parsed),
+                HasRefBounds = parsed.HasRefBounds,
+                RefBoundsMin = parsed.RefBoundsMin,
+                RefBoundsMax = parsed.RefBoundsMax,
                 HasTimeDependentMaterial = HasAnyTimeDependency(mesh),
                 LastTimeKey = evalTime.HasValue ? ComputeCombinedTimeKey(mesh, evalTime.Value) : 0L
             };
@@ -1056,6 +1542,8 @@ internal static class ModelGpuCache
                     ForceOpaque = mat.ForceOpaque,
                     CullBackface = mat.CullBackface,
                     DisableShadow = !mat.CastShadow,
+                    PartName = prev.PartName,
+                    PartGroupName = prev.PartGroupName,
                 };
                 ApplyNodeGraphToPart(device, ctx, mat.NodeGraph, ref info, nodeResolutionOverride, evalTime, newPins);
                 nextUnsorted[i] = info;
@@ -1077,13 +1565,28 @@ internal static class ModelGpuCache
         return true;
     }
 
-    private static void CopyPartTexturesFromTemplate(ParsedModel target, ParsedModel template)
+    private static void CopyPartTexturesFromTemplate(ParsedModel target, ParsedModel? primaryTemplate)
     {
+        Dictionary<string, ParsedModel?>? donorCache = null;
+
         for (int i = 0; i < target.Parts.Count; i++)
         {
             var dst = target.Parts[i];
             int srcIdx = dst.SourcePartIndex;
-            if (srcIdx < 0 || srcIdx >= template.Parts.Count) continue;
+            if (srcIdx < 0) continue;
+
+            ParsedModel? template = primaryTemplate;
+            if (!string.IsNullOrWhiteSpace(dst.SourceTextureFilePath))
+            {
+                donorCache ??= new Dictionary<string, ParsedModel?>(StringComparer.OrdinalIgnoreCase);
+                if (!donorCache.TryGetValue(dst.SourceTextureFilePath, out template))
+                {
+                    TryGetParsedModelOnly(dst.SourceTextureFilePath, out template);
+                    donorCache[dst.SourceTextureFilePath] = template;
+                }
+            }
+
+            if (template == null || srcIdx >= template.Parts.Count) continue;
 
             var src = template.Parts[srcIdx];
             dst.TexturePath = src.TexturePath;
@@ -1185,6 +1688,7 @@ internal static class ModelGpuCache
             }
             s_modifiedLru.Clear();
             s_parsedModelLru.Clear();
+            s_fileStatCache.Clear();
         }
         Viewport3D.Shading.ShaderNodeTextureCache.ClearAll();
         Viewport3D.Shading.LayerTextureRegistry.ClearAll();
@@ -1562,8 +2066,11 @@ internal static class ModelGpuCache
                     Ior = p.Ior > 0f ? p.Ior : 1.5f,
                     TransmissionTexture = trSrv,
                     ForceOpaque = p.ForceOpaque,
+                    AlphaCutoff = p.AlphaCutoff,
                     CullBackface = p.CullBackface,
                     DisableShadow = !p.CastShadow,
+                    PartName = p.Name,
+                    PartGroupName = p.GroupName,
                 };
                 baseDonorParts[i] = info;
                 ApplyNodeGraphToPart(device, ctx, p, ref info, null, evalTime, pinnedNodeResources);
@@ -1593,6 +2100,13 @@ internal static class ModelGpuCache
                 baseDonorParts)
             {
                 BoundingSupportPoints = ComputeBoundingSupportPoints(model),
+                HasRefBounds = true,
+                RefBoundsMin = model.BoundsMin,
+                RefBoundsMax = model.BoundsMax,
+                CpuVertices = model.Vertices,
+                CpuIndices = model.Indices,
+                ShapeKeys = model.ShapeKeys,
+                Skeleton = model.Skeleton,
             };
         }
         catch (Exception ex)

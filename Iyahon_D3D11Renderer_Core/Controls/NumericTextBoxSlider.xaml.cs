@@ -270,18 +270,22 @@ public partial class NumericTextBoxSlider : UserControl
             double baseSpan = Math.Max(0.0, (Maximum >= Minimum ? Maximum : Minimum) - Minimum);
             bool expanded = visSpan > baseSpan * 1.001;
 
-            PART_Slider.Minimum = lo;
-            PART_Slider.Maximum = hi;
-            PART_Slider.SmallChange = expanded
+            double nextSmall = expanded
                 ? (IsInteger ? Math.Max(1.0, Math.Round(visSpan * 0.01)) : visSpan * 0.01)
                 : (SmallChange > 0 ? SmallChange : visSpan * 0.01);
-            PART_Slider.LargeChange = expanded
+            double nextLarge = expanded
                 ? (IsInteger ? Math.Max(1.0, Math.Round(visSpan * 0.1)) : visSpan * 0.1)
                 : (LargeChange > 0 ? LargeChange : visSpan * 0.1);
-            PART_Slider.TickFrequency = IsInteger && TickFrequency <= 0 ? 1.0 : TickFrequency;
-            PART_Slider.IsSnapToTickEnabled = IsSnapToTickEnabled;
+            double nextTick = IsInteger && TickFrequency <= 0 ? 1.0 : TickFrequency;
+            double nextVal = Math.Clamp(clamped, lo, hi);
 
-            PART_Slider.Value = Math.Clamp(clamped, lo, hi);
+            if (Math.Abs(PART_Slider.Minimum - lo) > 1e-9) PART_Slider.Minimum = lo;
+            if (Math.Abs(PART_Slider.Maximum - hi) > 1e-9) PART_Slider.Maximum = hi;
+            if (Math.Abs(PART_Slider.SmallChange - nextSmall) > 1e-9) PART_Slider.SmallChange = nextSmall;
+            if (Math.Abs(PART_Slider.LargeChange - nextLarge) > 1e-9) PART_Slider.LargeChange = nextLarge;
+            if (Math.Abs(PART_Slider.TickFrequency - nextTick) > 1e-9) PART_Slider.TickFrequency = nextTick;
+            if (PART_Slider.IsSnapToTickEnabled != IsSnapToTickEnabled) PART_Slider.IsSnapToTickEnabled = IsSnapToTickEnabled;
+            if (Math.Abs(PART_Slider.Value - nextVal) > 1e-9) PART_Slider.Value = nextVal;
         }
         finally
         {
@@ -295,7 +299,9 @@ public partial class NumericTextBoxSlider : UserControl
     private void UpdateTextFromValue()
     {
         if (PART_TextBox == null) return;
-        PART_TextBox.Text = FormatValue(Value);
+        string text = FormatValue(Value);
+        if (!string.Equals(PART_TextBox.Text, text, StringComparison.Ordinal))
+            PART_TextBox.Text = text;
     }
 
     private double EffectiveHardMinimum

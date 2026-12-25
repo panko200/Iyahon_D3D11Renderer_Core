@@ -21,6 +21,7 @@ namespace Iyahon_D3D11Renderer_Core;
 internal static class DepthSortJsonPatch
 {
     private const string FieldName = "_useD3D11DepthSort";
+    private const string DisableLightingFieldName = "_disableD3D11Lighting";
 
     private static MethodBase TargetMethod()
         => AccessTools.Method(
@@ -33,24 +34,46 @@ internal static class DepthSortJsonPatch
         // VisualItem を継承する型のみ対象
         if (!typeof(VisualItem).IsAssignableFrom(type)) return;
 
-        // 既に注入済みならスキップ（二重適用防止）
+        bool hasDepthSort = false;
+        bool hasDisableLighting = false;
         foreach (var p in __result)
-            if (p.PropertyName == FieldName) return;
-
-        var injected = new JsonProperty
         {
-            PropertyName  = FieldName,
-            PropertyType  = typeof(bool),
-            DeclaringType = type,
-            ValueProvider = new DepthSortValueProvider(),
-            Readable      = true,
-            Writable      = true,
-            Required      = Required.Default,
-            NullValueHandling  = NullValueHandling.Ignore,
-            DefaultValueHandling = DefaultValueHandling.Populate,
-            DefaultValue  = false,
-        };
+            if (p.PropertyName == FieldName) hasDepthSort = true;
+            else if (p.PropertyName == DisableLightingFieldName) hasDisableLighting = true;
+        }
 
-        __result.Add(injected);
+        if (!hasDepthSort)
+        {
+            __result.Add(new JsonProperty
+            {
+                PropertyName  = FieldName,
+                PropertyType  = typeof(bool),
+                DeclaringType = type,
+                ValueProvider = new DepthSortValueProvider(),
+                Readable      = true,
+                Writable      = true,
+                Required      = Required.Default,
+                NullValueHandling    = NullValueHandling.Ignore,
+                DefaultValueHandling = DefaultValueHandling.Populate,
+                DefaultValue  = false,
+            });
+        }
+
+        if (!hasDisableLighting)
+        {
+            __result.Add(new JsonProperty
+            {
+                PropertyName  = DisableLightingFieldName,
+                PropertyType  = typeof(bool),
+                DeclaringType = type,
+                ValueProvider = new DisableLightingValueProvider(),
+                Readable      = true,
+                Writable      = true,
+                Required      = Required.Default,
+                NullValueHandling    = NullValueHandling.Ignore,
+                DefaultValueHandling = DefaultValueHandling.Populate,
+                DefaultValue  = false,
+            });
+        }
     }
 }

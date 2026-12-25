@@ -1,0 +1,891 @@
+<UserControl x:Class="Iyahon_D3D11Renderer_Core.Viewport3D.Rigging.RigAnimPanelControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Iyahon_D3D11Renderer_Core.Controls"
+             Background="#1D2027"
+             Foreground="#E5E7EB">
+  <UserControl.Resources>
+    <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+
+    <Style x:Key="RigSubTabBtn" TargetType="RadioButton">
+      <Setter Property="Background" Value="#16191F"/>
+      <Setter Property="Foreground" Value="#9CA5B4"/>
+      <Setter Property="BorderBrush" Value="#2E333D"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="8,4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="3" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#2A2F3A"/>
+                <Setter Property="Foreground" Value="#F1F5F9"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#2563EB"/>
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#60A5FA"/>
+                <Setter Property="Foreground" Value="#FFFFFF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="RigCatPill" TargetType="RadioButton">
+      <Setter Property="Background" Value="#252930"/>
+      <Setter Property="Foreground" Value="#CBD5E1"/>
+      <Setter Property="BorderBrush" Value="#3D434F"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="FontSize" Value="9.5"/>
+      <Setter Property="Padding" Value="6,2"/>
+      <Setter Property="Margin" Value="0,0,3,3"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="3" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#344960"/>
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#6090C4"/>
+                <Setter Property="Foreground" Value="#FFFFFF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="RigBtn" TargetType="Button">
+      <Setter Property="Background" Value="#2B2F37"/>
+      <Setter Property="Foreground" Value="#E5E7EB"/>
+      <Setter Property="BorderBrush" Value="#3D434F"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="7,3"/>
+      <Setter Property="FontSize" Value="10.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="3" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#3B424E"/>
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#5C667A"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="DarkRigComboBoxItem" TargetType="ComboBoxItem">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#E5E7EB"/>
+      <Setter Property="Padding" Value="6,4"/>
+      <Setter Property="FontSize" Value="10.5"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#2E3545"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#2563EB"/>
+                <Setter Property="Foreground" Value="#FFFFFF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="DarkRigComboBox" TargetType="ComboBox">
+      <Setter Property="Background" Value="#14171D"/>
+      <Setter Property="Foreground" Value="#F1F5F9"/>
+      <Setter Property="BorderBrush" Value="#3E4656"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="FontSize" Value="10.5"/>
+      <Setter Property="Padding" Value="6,3"/>
+      <Setter Property="ItemContainerStyle" Value="{StaticResource DarkRigComboBoxItem}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton x:Name="ToggleBtn" Focusable="False"
+                            IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                            ClickMode="Press">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="Bd" Background="#14171D" BorderBrush="#3E4656" BorderThickness="1" CornerRadius="3">
+                      <Grid>
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="*"/>
+                          <ColumnDefinition Width="18"/>
+                        </Grid.ColumnDefinitions>
+                        <Path Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center"
+                              Fill="#9CA5B4" Data="M 0 0 L 4 4 L 8 0 Z"/>
+                      </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True">
+                        <Setter TargetName="Bd" Property="BorderBrush" Value="#60A5FA"/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter x:Name="ContentSite" IsHitTestVisible="False"
+                                Content="{TemplateBinding SelectionBoxItem}"
+                                ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                Margin="6,3,20,3" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+              <Popup x:Name="Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
+                     AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                <Border Background="#1A1D24" BorderBrush="#3E4656" BorderThickness="1" CornerRadius="3"
+                        MinWidth="{TemplateBinding ActualWidth}" MaxHeight="240" Margin="0,2,0,0">
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel IsItemsHost="True"/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.5"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </UserControl.Resources>
+
+  <Border BorderBrush="#343842" BorderThickness="1,0,0,0" Padding="8,7">
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+
+      <!-- Header -->
+      <DockPanel Grid.Row="0" Margin="0,0,0,6">
+        <TextBlock Text="リグ・アニメ" FontSize="12" FontWeight="SemiBold" Foreground="#F1F5F9" VerticalAlignment="Center"/>
+        <TextBlock x:Name="targetNameText" DockPanel.Dock="Right" Text="未選択"
+                   FontSize="10" Foreground="#9CA5B4" VerticalAlignment="Center"
+                   TextTrimming="CharacterEllipsis" MaxWidth="150" HorizontalAlignment="Right"/>
+      </DockPanel>
+
+      <!-- Sub-tabs -->
+      <UniformGrid Grid.Row="1" Columns="4" Margin="0,0,0,7">
+        <RadioButton x:Name="tabShapeKeys" Style="{StaticResource RigSubTabBtn}" GroupName="RigSubTabs"
+                     Content="シェイプ" IsChecked="True" Margin="0,0,1,0" Padding="3,4" FontSize="9.5"
+                     Checked="SubTab_Changed"/>
+        <RadioButton x:Name="tabBones" Style="{StaticResource RigSubTabBtn}" GroupName="RigSubTabs"
+                     Content="ポーズ" Margin="1,0,1,0" Padding="3,4" FontSize="9.5"
+                     Checked="SubTab_Changed"/>
+        <RadioButton x:Name="tabRigEdit" Style="{StaticResource RigSubTabBtn}" GroupName="RigSubTabs"
+                     Content="リグ編集" Margin="1,0,1,0" Padding="3,4" FontSize="9.5"
+                     Checked="SubTab_Changed"/>
+        <RadioButton x:Name="tabVideoPose" Style="{StaticResource RigSubTabBtn}" GroupName="RigSubTabs"
+                     Content="動画AI" Margin="1,0,0,0" Padding="3,4" FontSize="9.5"
+                     Checked="SubTab_Changed"/>
+      </UniformGrid>
+
+      <!-- Shape Keys Panel -->
+      <Grid Grid.Row="2" x:Name="shapeKeysPanel">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Active Vertex Edit Banner -->
+        <Border Grid.Row="0" x:Name="editBanner" Visibility="Collapsed"
+                Background="#1E3A5F" BorderBrush="#60A5FA" BorderThickness="1"
+                CornerRadius="4" Padding="7,6" Margin="0,0,0,6">
+          <StackPanel>
+            <TextBlock x:Name="editBannerTitle" Text="編集中: -" FontSize="11" FontWeight="SemiBold" Foreground="#FFFFFF"/>
+            <TextBlock Text="ビューポート上で頂点を G/R/S 編集し、「確定して保存」を押してください。"
+                       FontSize="9.5" Foreground="#DBEAFE" TextWrapping="Wrap" Margin="0,2,0,5"/>
+            <UniformGrid Columns="2">
+              <Button Style="{StaticResource RigBtn}" Background="#16A34A" BorderBrush="#4ADE80"
+                      Content="✔ 確定して保存" Margin="0,0,3,0" Click="CommitEdit_Click"/>
+              <Button Style="{StaticResource RigBtn}" Content="✕ キャンセル"
+                      Margin="3,0,0,0" Click="CancelEdit_Click"/>
+            </UniformGrid>
+          </StackPanel>
+        </Border>
+
+        <!-- Search & Refresh -->
+        <Grid Grid.Row="1" Margin="0,0,0,4">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBox x:Name="searchBox" Grid.Column="0" FontSize="11" Padding="5,3"
+                   Background="#14171D" Foreground="#F1F5F9" BorderBrush="#3E4656" CaretBrush="#F1F5F9"
+                   TextChanged="SearchBox_TextChanged" ToolTip="シェイプキー名で検索"/>
+          <Button Grid.Column="1" Style="{StaticResource RigBtn}" Content="更新" Margin="4,0,0,0"
+                  Click="Refresh_Click" ToolTip="選択中モデルのシェイプキー一覧を再読込"/>
+        </Grid>
+
+        <!-- Category Filters -->
+        <WrapPanel Grid.Row="2" Margin="0,0,0,4">
+          <RadioButton x:Name="catAll" Style="{StaticResource RigCatPill}" GroupName="SkCat" Content="すべて" IsChecked="True" Checked="Category_Changed"/>
+          <RadioButton x:Name="catLip" Style="{StaticResource RigCatPill}" GroupName="SkCat" Content="口" Checked="Category_Changed"/>
+          <RadioButton x:Name="catEye" Style="{StaticResource RigCatPill}" GroupName="SkCat" Content="目" Checked="Category_Changed"/>
+          <RadioButton x:Name="catBrow" Style="{StaticResource RigCatPill}" GroupName="SkCat" Content="眉" Checked="Category_Changed"/>
+          <RadioButton x:Name="catExpr" Style="{StaticResource RigCatPill}" GroupName="SkCat" Content="表情" Checked="Category_Changed"/>
+          <RadioButton x:Name="catCustom" Style="{StaticResource RigCatPill}" GroupName="SkCat" Content="カスタム" Checked="Category_Changed"/>
+        </WrapPanel>
+
+        <!-- Virtualized Shape Key List -->
+        <Border Grid.Row="3" Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="2">
+          <Grid>
+            <ListBox x:Name="keyListBox"
+                     Background="Transparent" BorderThickness="0" Foreground="#E5E7EB"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     VirtualizingPanel.IsVirtualizing="True"
+                     VirtualizingPanel.VirtualizationMode="Recycling"
+                     SelectionChanged="KeyListBox_SelectionChanged">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <Grid Margin="1,2" HorizontalAlignment="Stretch">
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <DockPanel Grid.Row="0" LastChildFill="True">
+                      <Button DockPanel.Dock="Right" Style="{StaticResource RigBtn}" Padding="5,1" FontSize="9.5"
+                              Content="＋UI" Margin="4,0,0,0" Tag="{Binding Name}" Click="AddToShapeUi_Click"
+                              ToolTip="図形UIのアニメーションスライダーに追加"/>
+                      <Border DockPanel.Dock="Right" Background="#252A34" CornerRadius="2" Padding="4,0" Margin="4,0,0,0"
+                              Visibility="{Binding HasBadge, Converter={StaticResource BoolToVis}}">
+                        <TextBlock Text="{Binding BadgeText}" FontSize="9" Foreground="#93C5FD"/>
+                      </Border>
+                      <TextBlock Text="{Binding Name}" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <Grid Grid.Row="1" Margin="0,2,0,0">
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="38"/>
+                      </Grid.ColumnDefinitions>
+                      <Slider Grid.Column="0" Minimum="0" Maximum="100" SmallChange="1" LargeChange="10"
+                              Focusable="False" Tag="{Binding Name}"
+                              Value="{Binding PreviewPercent, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                              ValueChanged="PreviewSlider_ValueChanged"/>
+                      <TextBlock Grid.Column="1" Text="{Binding PreviewText}" FontSize="9.5"
+                                 Foreground="#9CA5B4" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
+                  </Grid>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+              <ListBox.ItemContainerStyle>
+                <Style TargetType="ListBoxItem">
+                  <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                  <Setter Property="Padding" Value="3,1"/>
+                </Style>
+              </ListBox.ItemContainerStyle>
+            </ListBox>
+            <TextBlock x:Name="emptyStateText" FontSize="10.5" Foreground="#9CA5B4"
+                       Text="「D3D11 3Dモデル」を選択すると&#x0a;シェイプキーが表示されます"
+                       TextWrapping="Wrap" TextAlignment="Center"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       IsHitTestVisible="False" Visibility="Collapsed"/>
+          </Grid>
+        </Border>
+
+        <!-- Creation & Edit Controls -->
+        <StackPanel Grid.Row="4" Margin="0,6,0,0">
+          <TextBlock x:Name="countText" Text="0 件" FontSize="9.5" Foreground="#9CA5B4" Margin="0,0,0,4"/>
+          <Grid Margin="0,0,0,4">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="newKeyNameBox" Grid.Column="0" FontSize="10.5" Padding="4,2"
+                     Background="#14171D" Foreground="#F1F5F9" BorderBrush="#3E4656" CaretBrush="#F1F5F9"
+                     ToolTip="新規シェイプキー名"/>
+            <Button x:Name="createKeyBtn" Grid.Column="1" Style="{StaticResource RigBtn}" Content="＋ 新規作成"
+                    Margin="4,0,0,0" Click="CreateKey_Click"/>
+          </Grid>
+          <UniformGrid Columns="3" Margin="0,0,0,3">
+            <Button x:Name="editVertsBtn" Style="{StaticResource RigBtn}" Content="✎ 頂点編集" Margin="0,0,2,0" Click="EditVertices_Click"/>
+            <Button x:Name="duplicateKeyBtn" Style="{StaticResource RigBtn}" Content="複製" Margin="1,0,1,0" Click="DuplicateKey_Click"/>
+            <Button x:Name="deleteKeyBtn" Style="{StaticResource RigBtn}" Content="削除" Margin="2,0,0,0" Click="DeleteKey_Click"/>
+          </UniformGrid>
+          <Button Style="{StaticResource RigBtn}" Content="プレビュー全リセット (0%)" Click="ResetPreview_Click"/>
+        </StackPanel>
+      </Grid>
+
+      <!-- Bones & Pose Editor Panel (Phase 14) -->
+      <Grid Grid.Row="2" x:Name="bonesPanel" Visibility="Collapsed">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Display & Keyframe Toggles -->
+        <WrapPanel Grid.Row="0" Margin="0,0,0,5">
+          <CheckBox x:Name="chkShowBones" Content="X-Ray表示" IsChecked="True" Foreground="#E5E7EB" FontSize="10.5"
+                    Margin="0,0,8,2" Checked="BoneOption_Changed" Unchecked="BoneOption_Changed"/>
+          <CheckBox x:Name="chkMajorOnly" Content="主要ボーンのみ" IsChecked="True" Foreground="#E5E7EB" FontSize="10.5"
+                    Margin="0,0,8,2" Checked="BoneOption_Changed" Unchecked="BoneOption_Changed"/>
+          <CheckBox x:Name="chkAutoKey" Content="自動キー" IsChecked="True" Foreground="#E5E7EB" FontSize="10.5"
+                    Margin="0,0,0,2" Checked="BoneOption_Changed" Unchecked="BoneOption_Changed"/>
+        </WrapPanel>
+
+        <!-- VMD Motion Loader Card -->
+        <Border Grid.Row="1" Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3"
+                Padding="6,5" Margin="0,0,0,5">
+          <StackPanel>
+            <DockPanel LastChildFill="True">
+              <Button DockPanel.Dock="Right" Style="{StaticResource RigBtn}" Content="解除" Padding="6,2" FontSize="9.5"
+                      Margin="3,0,0,0" Click="ClearVmd_Click"/>
+              <Button DockPanel.Dock="Right" Style="{StaticResource RigBtn}" Content="VMD読込..." Padding="6,2" FontSize="9.5"
+                      Click="LoadVmd_Click"/>
+              <TextBlock Text="VMDモーション" FontSize="10.5" FontWeight="SemiBold" Foreground="#93C5FD" VerticalAlignment="Center"/>
+            </DockPanel>
+            <TextBlock x:Name="vmdInfoText" Text="未読込" FontSize="9.5" Foreground="#9CA5B4"
+                       TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
+          </StackPanel>
+        </Border>
+
+        <!-- Bone Search -->
+        <Grid Grid.Row="2" Margin="0,0,0,4">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBox x:Name="boneSearchBox" Grid.Column="0" FontSize="11" Padding="5,3"
+                   Background="#14171D" Foreground="#F1F5F9" BorderBrush="#3E4656" CaretBrush="#F1F5F9"
+                   TextChanged="BoneSearchBox_TextChanged" ToolTip="ボーン名で検索"/>
+          <Button Grid.Column="1" Style="{StaticResource RigBtn}" Content="更新" Margin="4,0,0,0"
+                  Click="RefreshBones_Click"/>
+        </Grid>
+
+        <!-- Virtualized Bone List -->
+        <Border Grid.Row="3" Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="2">
+          <Grid>
+            <ListBox x:Name="boneListBox"
+                     Background="Transparent" BorderThickness="0" Foreground="#E5E7EB"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     VirtualizingPanel.IsVirtualizing="True"
+                     VirtualizingPanel.VirtualizationMode="Recycling"
+                     SelectionChanged="BoneListBox_SelectionChanged">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <DockPanel Margin="{Binding IndentMargin}" LastChildFill="True">
+                    <Button DockPanel.Dock="Right" Style="{StaticResource RigBtn}" Padding="4,0" FontSize="9"
+                            Content="＋UI" Margin="3,0,0,0" Tag="{Binding Name}" Click="AddBoneToUiRow_Click"
+                            ToolTip="このボーンをYMM4図形UIのアニメーションスライダーに追加"/>
+                    <Border DockPanel.Dock="Right" Background="#1E3A5F" CornerRadius="2" Padding="3,0" Margin="3,0,0,0"
+                            Visibility="{Binding IsInShapeUi, Converter={StaticResource BoolToVis}}">
+                      <TextBlock Text="UI" FontSize="8.5" Foreground="#93C5FD"/>
+                    </Border>
+                    <Border DockPanel.Dock="Right" Background="#143D2C" CornerRadius="2" Padding="3,0" Margin="3,0,0,0"
+                            Visibility="{Binding HasKeyBadge, Converter={StaticResource BoolToVis}}">
+                      <TextBlock Text="KEY" FontSize="8.5" Foreground="#6EE7B7"/>
+                    </Border>
+                    <Border DockPanel.Dock="Right" Background="#453016" CornerRadius="2" Padding="3,0" Margin="3,0,0,0"
+                            Visibility="{Binding IsIk, Converter={StaticResource BoolToVis}}">
+                      <TextBlock Text="IK" FontSize="8.5" Foreground="#FCD34D"/>
+                    </Border>
+                    <TextBlock Text="{Binding DisplayName}" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                  </DockPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+              <ListBox.ItemContainerStyle>
+                <Style TargetType="ListBoxItem">
+                  <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                  <Setter Property="Padding" Value="3,2"/>
+                </Style>
+              </ListBox.ItemContainerStyle>
+            </ListBox>
+            <TextBlock x:Name="boneEmptyText" FontSize="10.5" Foreground="#9CA5B4"
+                       Text="ボーン付き 3Dモデル を選択すると&#x0a;ここに骨格一覧が表示されます"
+                       TextWrapping="Wrap" TextAlignment="Center"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       IsHitTestVisible="False" Visibility="Collapsed"/>
+          </Grid>
+        </Border>
+
+        <!-- Selected Bone Transform Inspector -->
+        <StackPanel Grid.Row="4" Margin="0,5,0,0">
+          <DockPanel Margin="0,0,0,3">
+            <TextBlock x:Name="boneCountText" DockPanel.Dock="Right" Text="0 本" FontSize="9.5" Foreground="#9CA5B4"/>
+            <TextBlock x:Name="selectedBoneTitle" Text="選択ボーン: なし" FontSize="10.5" FontWeight="SemiBold"
+                       Foreground="#FDE68A" TextTrimming="CharacterEllipsis"/>
+          </DockPanel>
+
+          <TextBlock Text="回転° (Rキー + X/Y/Z・数値直入力可)" FontSize="9.5" Foreground="#9CA5B4"/>
+          <Grid Margin="0,1,0,1">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="16"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="X" Foreground="#F87171" FontSize="10" VerticalAlignment="Center"/>
+            <controls:NumericTextBoxSlider x:Name="boneRotX" Grid.Column="1" IsDarkTheme="True"
+                                           Minimum="-180" Maximum="180" HardMinimum="-3600" HardMaximum="3600"
+                                           SmallChange="1" LargeChange="15" StringFormat="0.0" TextBoxWidth="52"
+                                           ValueChanged="BoneSlider_ValueChanged" ValueCommitted="BoneSlider_ValueCommitted"/>
+          </Grid>
+          <Grid Margin="0,1,0,1">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="16"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="Y" Foreground="#4ADE80" FontSize="10" VerticalAlignment="Center"/>
+            <controls:NumericTextBoxSlider x:Name="boneRotY" Grid.Column="1" IsDarkTheme="True"
+                                           Minimum="-180" Maximum="180" HardMinimum="-3600" HardMaximum="3600"
+                                           SmallChange="1" LargeChange="15" StringFormat="0.0" TextBoxWidth="52"
+                                           ValueChanged="BoneSlider_ValueChanged" ValueCommitted="BoneSlider_ValueCommitted"/>
+          </Grid>
+          <Grid Margin="0,1,0,3">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="16"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="Z" Foreground="#60A5FA" FontSize="10" VerticalAlignment="Center"/>
+            <controls:NumericTextBoxSlider x:Name="boneRotZ" Grid.Column="1" IsDarkTheme="True"
+                                           Minimum="-180" Maximum="180" HardMinimum="-3600" HardMaximum="3600"
+                                           SmallChange="1" LargeChange="15" StringFormat="0.0" TextBoxWidth="52"
+                                           ValueChanged="BoneSlider_ValueChanged" ValueCommitted="BoneSlider_ValueCommitted"/>
+          </Grid>
+
+          <TextBlock Text="移動 (Gキー + X/Y/Z・数値直入力可)" FontSize="9.5" Foreground="#9CA5B4"/>
+          <Grid Margin="0,1,0,1">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="16"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="X" Foreground="#F87171" FontSize="10" VerticalAlignment="Center"/>
+            <controls:NumericTextBoxSlider x:Name="bonePosX" Grid.Column="1" IsDarkTheme="True"
+                                           Minimum="-20" Maximum="20" HardMinimum="-10000" HardMaximum="10000"
+                                           SmallChange="0.1" LargeChange="1" StringFormat="0.00" TextBoxWidth="52"
+                                           ValueChanged="BoneSlider_ValueChanged" ValueCommitted="BoneSlider_ValueCommitted"/>
+          </Grid>
+          <Grid Margin="0,1,0,1">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="16"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="Y" Foreground="#4ADE80" FontSize="10" VerticalAlignment="Center"/>
+            <controls:NumericTextBoxSlider x:Name="bonePosY" Grid.Column="1" IsDarkTheme="True"
+                                           Minimum="-20" Maximum="20" HardMinimum="-10000" HardMaximum="10000"
+                                           SmallChange="0.1" LargeChange="1" StringFormat="0.00" TextBoxWidth="52"
+                                           ValueChanged="BoneSlider_ValueChanged" ValueCommitted="BoneSlider_ValueCommitted"/>
+          </Grid>
+          <Grid Margin="0,1,0,4">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="16"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="Z" Foreground="#60A5FA" FontSize="10" VerticalAlignment="Center"/>
+            <controls:NumericTextBoxSlider x:Name="bonePosZ" Grid.Column="1" IsDarkTheme="True"
+                                           Minimum="-20" Maximum="20" HardMinimum="-10000" HardMaximum="10000"
+                                           SmallChange="0.1" LargeChange="1" StringFormat="0.00" TextBoxWidth="52"
+                                           ValueChanged="BoneSlider_ValueChanged" ValueCommitted="BoneSlider_ValueCommitted"/>
+          </Grid>
+
+          <Button x:Name="btnAddBoneToUi" Style="{StaticResource RigBtn}" Background="#1E3A5F" BorderBrush="#60A5FA"
+                  Content="＋ 選択ボーンをYMM4 UIへ追加" Margin="0,0,0,3" Click="AddSelectedBoneToUi_Click"
+                  ToolTip="D3D11 3Dモデルの図形UIにアニメーションスライダーとして追加します"/>
+          <UniformGrid Columns="2" Margin="0,0,0,3">
+            <Button x:Name="btnAddBoneKey" Style="{StaticResource RigBtn}" Content="◆ キー登録 (I)" Margin="0,0,2,0" Click="AddBoneKey_Click"/>
+            <Button x:Name="btnDelBoneKey" Style="{StaticResource RigBtn}" Content="キー削除" Margin="2,0,0,0" Click="DelBoneKey_Click"/>
+          </UniformGrid>
+          <UniformGrid Columns="2" Margin="0,0,0,3">
+            <Button Style="{StaticResource RigBtn}" Content="◀ 前キー" Margin="0,0,2,0" Click="PrevBoneKey_Click"/>
+            <Button Style="{StaticResource RigBtn}" Content="次キー ▶" Margin="2,0,0,0" Click="NextBoneKey_Click"/>
+          </UniformGrid>
+          <UniformGrid Columns="2">
+            <Button Style="{StaticResource RigBtn}" Content="ボーンリセット" Margin="0,0,2,0" Click="ResetBone_Click"/>
+            <Button Style="{StaticResource RigBtn}" Content="全リセット" Margin="2,0,0,0" Click="ResetAllBones_Click"/>
+          </UniformGrid>
+
+          <!-- Phase 17: SpringBone / Auto-Blink / Auto Lip-Sync quick bar -->
+          <Border Background="#16191F" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="6,4" Margin="0,5,0,0">
+            <StackPanel>
+              <DockPanel Margin="0,0,0,3">
+                <TextBlock Text="揺れもの / 自動表情" FontSize="9.5" FontWeight="SemiBold" Foreground="#CBD5E1"/>
+                <TextBlock x:Name="springInfoText" DockPanel.Dock="Right" Text="揺れもの: 0" FontSize="9" Foreground="#9CA5B4" HorizontalAlignment="Right"/>
+              </DockPanel>
+              <WrapPanel>
+                <CheckBox x:Name="chkSpringBone" Content="揺れもの物理" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,0"
+                          Checked="Phase17Toggle_Changed" Unchecked="Phase17Toggle_Changed"/>
+                <CheckBox x:Name="chkAutoBlink" Content="自動まばたき" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,0"
+                          Checked="Phase17Toggle_Changed" Unchecked="Phase17Toggle_Changed"/>
+                <CheckBox x:Name="chkAutoLipSync" Content="自動リップシンク" Foreground="#E5E7EB" FontSize="9.5"
+                          Checked="Phase17Toggle_Changed" Unchecked="Phase17Toggle_Changed"/>
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Grid>
+
+      <!-- Rig Edit Panel (Phase 15: Bone Edit / Weight Paint / 2-Bone IK) -->
+      <Grid Grid.Row="2" x:Name="rigEditPanel" Visibility="Collapsed">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <UniformGrid Grid.Row="0" Columns="3" Margin="0,0,0,6">
+          <RadioButton x:Name="rigModeBoneEdit" Style="{StaticResource RigCatPill}" GroupName="RigEditModes"
+                       Content="骨格編集" IsChecked="True" HorizontalContentAlignment="Center" Margin="0,0,2,0"
+                       Checked="RigEditMode_Changed"/>
+          <RadioButton x:Name="rigModeWeight" Style="{StaticResource RigCatPill}" GroupName="RigEditModes"
+                       Content="ウェイト" HorizontalContentAlignment="Center" Margin="1,0,1,0"
+                       Checked="RigEditMode_Changed"/>
+          <RadioButton x:Name="rigModeIk" Style="{StaticResource RigCatPill}" GroupName="RigEditModes"
+                       Content="2ボーンIK" HorizontalContentAlignment="Center" Margin="2,0,0,0"
+                       Checked="RigEditMode_Changed"/>
+        </UniformGrid>
+
+        <!-- SubMode 1: Bone Edit -->
+        <Grid Grid.Row="1" x:Name="boneEditSubPanel">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*" MinHeight="110"/>
+            <RowDefinition Height="Auto"/>
+          </Grid.RowDefinitions>
+
+          <StackPanel Grid.Row="0" Margin="0,0,0,4">
+            <Button Style="{StaticResource RigBtn}" Background="#1E3A5F" BorderBrush="#60A5FA"
+                    Content="人型リグを自動生成 (19本+4IK)" Margin="0,0,0,3"
+                    Click="GenHumanoidRig_Click" ToolTip="モデルサイズに合わせて標準人型骨格・自動ウェイト・4肢IKを生成します"/>
+            <UniformGrid Columns="2" Margin="0,0,0,3">
+              <Button Style="{StaticResource RigBtn}" Content="元骨格を複製編集" Margin="0,0,2,0" Click="ForkSkeleton_Click"/>
+              <Button Style="{StaticResource RigBtn}" Content="自動ウェイト適用" Margin="2,0,0,0" Click="AutoWeight_Click"/>
+            </UniformGrid>
+            <UniformGrid Columns="3">
+              <Button Style="{StaticResource RigBtn}" Content="＋ 追加" Margin="0,0,2,0" Click="AddCustomBone_Click"/>
+              <Button Style="{StaticResource RigBtn}" Content="押出 (E)" Margin="1,0,1,0" Click="ExtrudeCustomBone_Click"/>
+              <Button Style="{StaticResource RigBtn}" Content="削除" Margin="2,0,0,0" Click="DeleteCustomBone_Click"/>
+            </UniformGrid>
+          </StackPanel>
+
+          <Grid Grid.Row="1" Margin="0,0,0,4">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="rigEditSearchBox" Grid.Column="0" FontSize="10.5" Padding="4,2"
+                     Background="#14171D" Foreground="#F1F5F9" BorderBrush="#3E4656" CaretBrush="#F1F5F9"
+                     TextChanged="RigEditFilter_Changed" ToolTip="ボーン名で検索"/>
+            <CheckBox x:Name="chkRigEditMajorOnly" Grid.Column="1" Content="主要" IsChecked="True"
+                      Foreground="#CBD5E1" FontSize="10" VerticalAlignment="Center" Margin="5,0,0,0"
+                      Checked="RigEditFilter_Changed" Unchecked="RigEditFilter_Changed"/>
+          </Grid>
+
+          <Border Grid.Row="2" Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="2">
+            <ListBox x:Name="rigEditBoneList"
+                     Background="Transparent" BorderThickness="0" Foreground="#E5E7EB"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     VirtualizingPanel.IsVirtualizing="True"
+                     VirtualizingPanel.VirtualizationMode="Recycling"
+                     SelectionChanged="RigEditBoneList_SelectionChanged">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding DisplayName}" Margin="{Binding IndentMargin}" FontSize="10.5" TextTrimming="CharacterEllipsis"/>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </Border>
+
+          <ScrollViewer Grid.Row="3" MaxHeight="260" VerticalScrollBarVisibility="Auto" Margin="0,5,0,0">
+            <StackPanel>
+              <Grid Margin="0,0,0,3">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="editBoneNameBox" Grid.Column="0" FontSize="10.5" Padding="4,2"
+                         Background="#14171D" Foreground="#F1F5F9" BorderBrush="#3E4656" CaretBrush="#F1F5F9"/>
+                <Button Grid.Column="1" Style="{StaticResource RigBtn}" Content="改名" Margin="4,0,0,0" Click="RenameCustomBone_Click"/>
+              </Grid>
+
+              <DockPanel Margin="0,0,0,4">
+                <TextBlock Text="親:" FontSize="10" Foreground="#9CA5B4" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                <ComboBox x:Name="editBoneParentCombo" Style="{StaticResource DarkRigComboBox}" SelectionChanged="EditBoneParent_Changed"/>
+              </DockPanel>
+
+              <TextBlock Text="Head 座標 (Gキーで移動可)" FontSize="9.5" FontWeight="SemiBold" Foreground="#22D3EE"/>
+              <Grid Margin="0,1,0,1"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="X" Foreground="#F87171" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="headPosX" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.02" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="52" ValueChanged="RestJoint_ValueChanged" ValueCommitted="RestJoint_ValueCommitted"/></Grid>
+              <Grid Margin="0,1,0,1"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="Y" Foreground="#4ADE80" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="headPosY" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.02" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="52" ValueChanged="RestJoint_ValueChanged" ValueCommitted="RestJoint_ValueCommitted"/></Grid>
+              <Grid Margin="0,1,0,3"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="Z" Foreground="#60A5FA" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="headPosZ" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.02" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="52" ValueChanged="RestJoint_ValueChanged" ValueCommitted="RestJoint_ValueCommitted"/></Grid>
+
+              <TextBlock Text="Tail 座標" FontSize="9.5" FontWeight="SemiBold" Foreground="#FDE047"/>
+              <Grid Margin="0,1,0,1"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="X" Foreground="#F87171" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="tailPosX" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.02" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="52" ValueChanged="RestJoint_ValueChanged" ValueCommitted="RestJoint_ValueCommitted"/></Grid>
+              <Grid Margin="0,1,0,1"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="Y" Foreground="#4ADE80" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="tailPosY" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.02" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="52" ValueChanged="RestJoint_ValueChanged" ValueCommitted="RestJoint_ValueCommitted"/></Grid>
+              <Grid Margin="0,1,0,4"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="Z" Foreground="#60A5FA" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="tailPosZ" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.02" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="52" ValueChanged="RestJoint_ValueChanged" ValueCommitted="RestJoint_ValueCommitted"/></Grid>
+
+              <Button Style="{StaticResource RigBtn}" Content="カスタムリグを初期化（元データに戻す）" Click="ResetCustomRig_Click"/>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+
+        <!-- SubMode 2: Weight Paint -->
+        <Grid Grid.Row="1" x:Name="weightPaintSubPanel" Visibility="Collapsed">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*" MinHeight="110"/>
+            <RowDefinition Height="Auto"/>
+          </Grid.RowDefinitions>
+
+          <StackPanel Grid.Row="0" Margin="0,0,0,4">
+            <WrapPanel Margin="0,0,0,4">
+              <CheckBox x:Name="chkWeightHeatmap" Content="ヒートマップ表示" IsChecked="True" Foreground="#E5E7EB" FontSize="10.5"
+                        Margin="0,0,10,0" Checked="WeightOption_Changed" Unchecked="WeightOption_Changed"/>
+              <CheckBox x:Name="chkBrushMirrorX" Content="Xミラー" IsChecked="False" Foreground="#E5E7EB" FontSize="10.5"
+                        Checked="WeightOption_Changed" Unchecked="WeightOption_Changed"/>
+            </WrapPanel>
+            <UniformGrid Columns="4" Margin="0,0,0,4">
+              <RadioButton x:Name="brushAdd" Style="{StaticResource RigCatPill}" GroupName="WtBrush" Content="加算" IsChecked="True" HorizontalContentAlignment="Center" Margin="0,0,1,0" Checked="BrushMode_Changed"/>
+              <RadioButton x:Name="brushSub" Style="{StaticResource RigCatPill}" GroupName="WtBrush" Content="減算" HorizontalContentAlignment="Center" Margin="1,0,1,0" Checked="BrushMode_Changed"/>
+              <RadioButton x:Name="brushSet" Style="{StaticResource RigCatPill}" GroupName="WtBrush" Content="設定" HorizontalContentAlignment="Center" Margin="1,0,1,0" Checked="BrushMode_Changed"/>
+              <RadioButton x:Name="brushSmooth" Style="{StaticResource RigCatPill}" GroupName="WtBrush" Content="滑らか" HorizontalContentAlignment="Center" Margin="1,0,0,0" Checked="BrushMode_Changed"/>
+            </UniformGrid>
+            <TextBlock Text="※ Ctrl+クリックでビューポートからボーン切替" FontSize="9" Foreground="#9CA5B4" Margin="0,0,0,2"/>
+          </StackPanel>
+
+          <Border Grid.Row="1" Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="2">
+            <ListBox x:Name="weightBoneList"
+                     Background="Transparent" BorderThickness="0" Foreground="#E5E7EB"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     VirtualizingPanel.IsVirtualizing="True"
+                     VirtualizingPanel.VirtualizationMode="Recycling"
+                     SelectionChanged="WeightBoneList_SelectionChanged">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding DisplayName}" Margin="{Binding IndentMargin}" FontSize="10.5" TextTrimming="CharacterEllipsis"/>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </Border>
+
+          <StackPanel Grid.Row="2" Margin="0,5,0,0">
+            <TextBlock Text="ブラシ半径 (px)" FontSize="9.5" Foreground="#9CA5B4"/>
+            <controls:NumericTextBoxSlider x:Name="brushRadiusSlider" IsDarkTheme="True" Minimum="15" Maximum="200" HardMinimum="5" HardMaximum="400" SmallChange="2" LargeChange="10" StringFormat="0" TextBoxWidth="46" Value="55" ValueChanged="BrushParam_Changed"/>
+            <TextBlock Text="ブラシ強さ" FontSize="9.5" Foreground="#9CA5B4" Margin="0,2,0,0"/>
+            <controls:NumericTextBoxSlider x:Name="brushStrengthSlider" IsDarkTheme="True" Minimum="0.05" Maximum="1.0" HardMinimum="0.01" HardMaximum="1.0" SmallChange="0.05" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="46" Value="0.50" ValueChanged="BrushParam_Changed"/>
+            <TextBlock Text="目標ウェイト (設定モード用)" FontSize="9.5" Foreground="#9CA5B4" Margin="0,2,0,0"/>
+            <controls:NumericTextBoxSlider x:Name="brushTargetSlider" IsDarkTheme="True" Minimum="0.0" Maximum="1.0" HardMinimum="0.0" HardMaximum="1.0" SmallChange="0.05" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="46" Value="1.00" ValueChanged="BrushParam_Changed"/>
+            <UniformGrid Columns="2" Margin="0,5,0,0">
+              <Button Style="{StaticResource RigBtn}" Content="自動ウェイト再計算" Margin="0,0,2,0" Click="AutoWeight_Click"/>
+              <Button Style="{StaticResource RigBtn}" Content="選択ボーンを0クリア" Margin="2,0,0,0" Click="ClearBoneWeight_Click"/>
+            </UniformGrid>
+          </StackPanel>
+        </Grid>
+
+        <!-- SubMode 3: 2-Bone Analytical IK -->
+        <Grid Grid.Row="1" x:Name="twoBoneIkSubPanel" Visibility="Collapsed">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*" MinHeight="100"/>
+            <RowDefinition Height="Auto"/>
+          </Grid.RowDefinitions>
+
+          <StackPanel Grid.Row="0" Margin="0,0,0,5">
+            <Button Style="{StaticResource RigBtn}" Background="#1E3A5F" BorderBrush="#60A5FA"
+                    Content="人型4肢IKを自動設定" Margin="0,0,0,5" Click="AutoSetupIk_Click"/>
+            <TextBlock Text="先端ボーン (ビューポートクリックでも選択可)" FontSize="9.5" Foreground="#9CA5B4" Margin="0,0,0,2"/>
+            <ComboBox x:Name="ikTipBoneCombo" Style="{StaticResource DarkRigComboBox}" Margin="0,0,0,2"
+                      SelectionChanged="IkTipBoneCombo_Changed"/>
+            <TextBlock x:Name="ikCandidateChainText" Text="チェーン: 未選択" FontSize="9.5" Foreground="#34D399"
+                       TextTrimming="CharacterEllipsis" Margin="0,0,0,3"/>
+            <Button x:Name="btnAddIkFromBone" Style="{StaticResource RigBtn}" Content="＋ このボーンを先端としてIK作成" Click="AddIkFromBone_Click"/>
+          </StackPanel>
+
+          <Border Grid.Row="1" Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="2">
+            <ListBox x:Name="ikListBox"
+                     Background="Transparent" BorderThickness="0" Foreground="#E5E7EB"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     SelectionChanged="IkListBox_SelectionChanged">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <DockPanel LastChildFill="True" Margin="1,2">
+                    <Button DockPanel.Dock="Right" Style="{StaticResource RigBtn}" Content="削除" Padding="4,0" FontSize="9" Margin="3,0,0,0" Tag="{Binding Name}" Click="DeleteIkRow_Click"/>
+                    <Button DockPanel.Dock="Right" Style="{StaticResource RigBtn}" Content="＋UI" Padding="4,0" FontSize="9" Margin="3,0,0,0" Tag="{Binding Name}" Click="AddIkToUiRow_Click"/>
+                    <CheckBox IsChecked="{Binding Enabled, Mode=OneWay}" Tag="{Binding Name}" Margin="0,0,4,0" VerticalAlignment="Center" Checked="IkEnabled_Changed" Unchecked="IkEnabled_Changed"/>
+                    <StackPanel>
+                      <TextBlock Text="{Binding Name}" FontSize="10.5" FontWeight="SemiBold" Foreground="#FDE68A"/>
+                      <TextBlock Text="{Binding ChainText}" FontSize="9" Foreground="#9CA5B4" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                  </DockPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </Border>
+
+          <ScrollViewer Grid.Row="2" MaxHeight="200" VerticalScrollBarVisibility="Auto" Margin="0,5,0,0">
+            <StackPanel>
+              <TextBlock x:Name="selectedIkTitle" Text="選択IK: なし" FontSize="10.5" FontWeight="SemiBold" Foreground="#FDE68A" Margin="0,0,0,2"/>
+              <TextBlock Text="適用率 (Weight)" FontSize="9.5" Foreground="#9CA5B4"/>
+              <controls:NumericTextBoxSlider x:Name="ikWeightSlider" IsDarkTheme="True" Minimum="0" Maximum="1" HardMinimum="0" HardMaximum="1" SmallChange="0.05" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="52" Value="1.00" ValueChanged="IkParam_Changed" ValueCommitted="IkParam_Committed"/>
+              <TextBlock Text="ポール方向オフセット" FontSize="9.5" Foreground="#9CA5B4" Margin="0,3,0,1"/>
+              <Grid Margin="0,1,0,1"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="X" Foreground="#F87171" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="ikPoleX" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.05" LargeChange="0.2" StringFormat="0.00" TextBoxWidth="52" ValueChanged="IkParam_Changed" ValueCommitted="IkParam_Committed"/></Grid>
+              <Grid Margin="0,1,0,1"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="Y" Foreground="#4ADE80" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="ikPoleY" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.05" LargeChange="0.2" StringFormat="0.00" TextBoxWidth="52" ValueChanged="IkParam_Changed" ValueCommitted="IkParam_Committed"/></Grid>
+              <Grid Margin="0,1,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="Z" Foreground="#60A5FA" FontSize="10" VerticalAlignment="Center"/><controls:NumericTextBoxSlider x:Name="ikPoleZ" Grid.Column="1" IsDarkTheme="True" Minimum="-5" Maximum="5" HardMinimum="-1000" HardMaximum="1000" SmallChange="0.05" LargeChange="0.2" StringFormat="0.00" TextBoxWidth="52" ValueChanged="IkParam_Changed" ValueCommitted="IkParam_Committed"/></Grid>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+      </Grid>
+
+      <!-- Video AI Pose Estimation Panel (Phase 16) -->
+      <ScrollViewer Grid.Row="2" x:Name="videoPosePanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="0,0,2,6">
+          <!-- Model Status & Download Card -->
+          <Border Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="6,5" Margin="0,0,0,6">
+            <StackPanel>
+              <TextBlock Text="AIモデル (ONNX / Python不要)" FontSize="10.5" FontWeight="SemiBold" Foreground="#93C5FD"/>
+              <TextBlock x:Name="vpModelStatusText" Text="確認中..." FontSize="9" Foreground="#9CA5B4" TextWrapping="Wrap" Margin="0,2,0,4"/>
+              <UniformGrid Columns="2" Margin="0,0,0,3">
+                <Button x:Name="vpDlBasicBtn" Style="{StaticResource RigBtn}" Content="基本パックDL (205MB)" Margin="0,0,2,0" Padding="4,3" FontSize="9.5" Click="VpDownloadBasic_Click"
+                        ToolTip="DWPose + アニメ人物検出 + 実写YOLOX-S をダウンロード"/>
+                <Button x:Name="vpDl3DBtn" Style="{StaticResource RigBtn}" Content="3D高精度DL (352MB)" Margin="2,0,0,0" Padding="4,3" FontSize="9.5" Click="VpDownload3D_Click"
+                        ToolTip="RTMW3D-X (真3D推定) をダウンロード"/>
+              </UniformGrid>
+              <Button x:Name="vpDlCancelBtn" Style="{StaticResource RigBtn}" Content="ダウンロード中止" Visibility="Collapsed" Margin="0,0,0,3" Click="VpDownloadCancel_Click"/>
+              <ProgressBar x:Name="vpDlProgress" Height="5" Minimum="0" Maximum="100" Visibility="Collapsed" Margin="0,0,0,2"/>
+              <TextBlock x:Name="vpDlMsgText" FontSize="9" Foreground="#60A5FA" TextWrapping="Wrap" Visibility="Collapsed"/>
+            </StackPanel>
+          </Border>
+
+          <!-- Media Selection Card -->
+          <Border Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="6,5" Margin="0,0,0,6">
+            <StackPanel>
+              <DockPanel LastChildFill="True">
+                <Button DockPanel.Dock="Right" Style="{StaticResource RigBtn}" Content="選択..." Padding="8,2" Click="VpSelectMedia_Click"/>
+                <TextBlock Text="入力動画 / 参考画像" FontSize="10.5" FontWeight="SemiBold" Foreground="#93C5FD" VerticalAlignment="Center"/>
+              </DockPanel>
+              <TextBlock x:Name="vpMediaPathText" Text="未選択" FontSize="9.5" Foreground="#E5E7EB" TextTrimming="CharacterEllipsis" Margin="0,3,0,1"/>
+              <TextBlock x:Name="vpMediaInfoText" Text="対応: mp4 / mov / avi / mkv / webm / png / jpg" FontSize="9" Foreground="#9CA5B4" TextWrapping="Wrap"/>
+            </StackPanel>
+          </Border>
+
+          <!-- Estimation Options Card -->
+          <Border Background="#14171D" BorderBrush="#2E333D" BorderThickness="1" CornerRadius="3" Padding="6,5" Margin="0,0,0,6">
+            <StackPanel>
+              <TextBlock Text="推定オプション" FontSize="10.5" FontWeight="SemiBold" Foreground="#93C5FD" Margin="0,0,0,4"/>
+
+              <TextBlock Text="映像タイプ (人物検出)" FontSize="9.5" Foreground="#9CA5B4"/>
+              <ComboBox x:Name="vpDetectorCombo" Style="{StaticResource DarkRigComboBox}" SelectedIndex="0" Margin="0,1,0,4">
+                <ComboBoxItem Content="自動 (アニメ + 実写)" Tag="Auto"/>
+                <ComboBoxItem Content="アニメ (YOLOv8 Anime)" Tag="Anime"/>
+                <ComboBoxItem Content="実写 (YOLOX-S)" Tag="LiveAction"/>
+                <ComboBoxItem Content="画面全体 (検出スキップ)" Tag="FullFrame"/>
+              </ComboBox>
+
+              <TextBlock Text="ポーズ推定モデル" FontSize="9.5" Foreground="#9CA5B4"/>
+              <ComboBox x:Name="vpModelCombo" Style="{StaticResource DarkRigComboBox}" SelectedIndex="0" Margin="0,1,0,4">
+                <ComboBoxItem Content="DWPose (軽量・アニメ◎)" Tag="DwPose"/>
+                <ComboBoxItem Content="RTMW3D-X (3D高精度)" Tag="Rtmw3dX"/>
+              </ComboBox>
+
+              <TextBlock Text="対象人物 (複数人時)" FontSize="9.5" Foreground="#9CA5B4"/>
+              <ComboBox x:Name="vpTargetCombo" Style="{StaticResource DarkRigComboBox}" SelectedIndex="0" Margin="0,1,0,4">
+                <ComboBoxItem Content="最大人物" Tag="Largest"/>
+                <ComboBoxItem Content="中央優先" Tag="Center"/>
+                <ComboBoxItem Content="左の人物" Tag="Leftmost"/>
+                <ComboBoxItem Content="右の人物" Tag="Rightmost"/>
+              </ComboBox>
+
+              <Grid Margin="0,0,0,4">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Margin="0,0,2,0">
+                  <TextBlock Text="開始秒" FontSize="9" Foreground="#9CA5B4"/>
+                  <TextBox x:Name="vpStartSecBox" Text="0" FontSize="10" Padding="4,2" Background="#1D2027" Foreground="#F1F5F9" BorderBrush="#3E4656" CaretBrush="#F1F5F9"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Margin="1,0,1,0">
+                  <TextBlock Text="終了秒(0=末尾)" FontSize="9" Foreground="#9CA5B4"/>
+                  <TextBox x:Name="vpEndSecBox" Text="0" FontSize="10" Padding="4,2" Background="#1D2027" Foreground="#F1F5F9" BorderBrush="#3E4656" CaretBrush="#F1F5F9"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2" Margin="2,0,0,0">
+                  <TextBlock Text="サンプルFPS" FontSize="9" Foreground="#9CA5B4"/>
+                  <ComboBox x:Name="vpSampleFpsCombo" Style="{StaticResource DarkRigComboBox}" SelectedIndex="1">
+                    <ComboBoxItem Content="15" Tag="15"/>
+                    <ComboBoxItem Content="24" Tag="24"/>
+                    <ComboBoxItem Content="30" Tag="30"/>
+                    <ComboBoxItem Content="60" Tag="60"/>
+                  </ComboBox>
+                </StackPanel>
+              </Grid>
+
+              <TextBlock Text="スムージング強度 (One-Euroフィルタ)" FontSize="9.5" Foreground="#9CA5B4"/>
+              <controls:NumericTextBoxSlider x:Name="vpSmoothSlider" IsDarkTheme="True"
+                                             Minimum="0.0" Maximum="1.0" HardMinimum="0.0" HardMaximum="1.0"
+                                             SmallChange="0.05" LargeChange="0.1" StringFormat="0.00" TextBoxWidth="46" Value="0.55"/>
+
+              <WrapPanel Margin="0,5,0,0">
+                <CheckBox x:Name="vpChkMirror" Content="左右反転(ミラー)" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,3"/>
+                <CheckBox x:Name="vpChkRootMotion" Content="腰移動" IsChecked="True" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,3"/>
+                <CheckBox x:Name="vpChkFootGround" Content="足接地補正" IsChecked="True" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,3"/>
+                <CheckBox x:Name="vpChkUpperOnly" Content="上半身のみ" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,3"/>
+                <CheckBox x:Name="vpChkFingers" Content="手指も推定" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,3"/>
+                <CheckBox x:Name="vpChkFromCurrentFrame" Content="現在Fから配置" IsChecked="True" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,3"/>
+                <CheckBox x:Name="vpChkMerge" Content="既存キーにマージ" Foreground="#E5E7EB" FontSize="9.5" Margin="0,0,8,3"/>
+                <CheckBox x:Name="vpChkUseGpu" Content="GPU高速化(DirectML)" IsChecked="True" Foreground="#93C5FD" FontSize="9.5" Margin="0,0,0,3"/>
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+
+          <!-- Run & Export Card -->
+          <Button x:Name="vpRunBtn" Style="{StaticResource RigBtn}" Background="#2563EB" BorderBrush="#60A5FA"
+                  Content="▶ 動画からポーズ推定して適用" FontWeight="SemiBold" Padding="8,6" Margin="0,0,0,4" Click="VpRun_Click"/>
+          <Button x:Name="vpRunCancelBtn" Style="{StaticResource RigBtn}" Content="推定を中止" Visibility="Collapsed" Margin="0,0,0,4" Click="VpRunCancel_Click"/>
+          <ProgressBar x:Name="vpRunProgress" Height="6" Minimum="0" Maximum="100" Visibility="Collapsed" Margin="0,0,0,3"/>
+          <TextBlock x:Name="vpRunStatusText" Text="" FontSize="9.5" Foreground="#93C5FD" TextWrapping="Wrap" Margin="0,0,0,5"/>
+          <Button x:Name="vpExportVmdBtn" Style="{StaticResource RigBtn}" Content="💾 推定モーションをVMD保存..." IsEnabled="False" Click="VpExportVmd_Click"/>
+        </StackPanel>
+      </ScrollViewer>
+    </Grid>
+  </Border>
+</UserControl>

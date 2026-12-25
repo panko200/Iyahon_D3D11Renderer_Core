@@ -130,7 +130,8 @@ public partial class BezierCurvePointEditor : UserControl, IPropertyEditorContro
             for (int i = 0; i < _data.Points.Count; i++)
             {
                 var p = _data.Points[i];
-                pointsList.Items.Add($"#{i}: ({p.X:F0}, {p.Y:F0}, {p.Z:F0})  太さ:{p.Size:F1}");
+                var dp = BlenderAxisContext.IsBlenderAxisActive ? BlenderAxisMath.ModelLocalToBlender(p.Position) : p.Position;
+                pointsList.Items.Add($"#{i}: ({dp.X:F0}, {dp.Y:F0}, {dp.Z:F0})  太さ:{p.Size:F1}");
             }
 
             if (_data.Points.Count == 0)
@@ -164,18 +165,22 @@ public partial class BezierCurvePointEditor : UserControl, IPropertyEditorContro
             }
 
             var pt = _data.Points[_selectedIndex];
+            bool bl = BlenderAxisContext.IsBlenderAxisActive;
+            var dp = bl ? BlenderAxisMath.ModelLocalToBlender(pt.Position) : pt.Position;
+            var hi = bl ? BlenderAxisMath.ModelLocalToBlender(pt.HandleIn) : pt.HandleIn;
+            var ho = bl ? BlenderAxisMath.ModelLocalToBlender(pt.HandleOut) : pt.HandleOut;
             selectedHeader.Text = $"制御点 #{_selectedIndex} の設定";
-            tbPosX.Text = pt.X.ToString("0.##", CultureInfo.InvariantCulture);
-            tbPosY.Text = pt.Y.ToString("0.##", CultureInfo.InvariantCulture);
-            tbPosZ.Text = pt.Z.ToString("0.##", CultureInfo.InvariantCulture);
+            tbPosX.Text = dp.X.ToString("0.##", CultureInfo.InvariantCulture);
+            tbPosY.Text = dp.Y.ToString("0.##", CultureInfo.InvariantCulture);
+            tbPosZ.Text = dp.Z.ToString("0.##", CultureInfo.InvariantCulture);
             tbSize.Text = pt.Size.ToString("0.##", CultureInfo.InvariantCulture);
             tbTilt.Text = pt.TiltDeg.ToString("0.#", CultureInfo.InvariantCulture);
-            tbInX.Text = pt.HandleInX.ToString("0.##", CultureInfo.InvariantCulture);
-            tbInY.Text = pt.HandleInY.ToString("0.##", CultureInfo.InvariantCulture);
-            tbInZ.Text = pt.HandleInZ.ToString("0.##", CultureInfo.InvariantCulture);
-            tbOutX.Text = pt.HandleOutX.ToString("0.##", CultureInfo.InvariantCulture);
-            tbOutY.Text = pt.HandleOutY.ToString("0.##", CultureInfo.InvariantCulture);
-            tbOutZ.Text = pt.HandleOutZ.ToString("0.##", CultureInfo.InvariantCulture);
+            tbInX.Text = hi.X.ToString("0.##", CultureInfo.InvariantCulture);
+            tbInY.Text = hi.Y.ToString("0.##", CultureInfo.InvariantCulture);
+            tbInZ.Text = hi.Z.ToString("0.##", CultureInfo.InvariantCulture);
+            tbOutX.Text = ho.X.ToString("0.##", CultureInfo.InvariantCulture);
+            tbOutY.Text = ho.Y.ToString("0.##", CultureInfo.InvariantCulture);
+            tbOutZ.Text = ho.Z.ToString("0.##", CultureInfo.InvariantCulture);
             cbAutoSmooth.IsChecked = pt.AutoSmooth;
         }
         finally
@@ -325,17 +330,18 @@ public partial class BezierCurvePointEditor : UserControl, IPropertyEditorContro
                 ? v
                 : fallback;
 
-        pt.X = Parse(tbPosX.Text, pt.X);
-        pt.Y = Parse(tbPosY.Text, pt.Y);
-        pt.Z = Parse(tbPosZ.Text, pt.Z);
+        bool bl = BlenderAxisContext.IsBlenderAxisActive;
+        var curP = bl ? BlenderAxisMath.ModelLocalToBlender(pt.Position) : pt.Position;
+        var curIn = bl ? BlenderAxisMath.ModelLocalToBlender(pt.HandleIn) : pt.HandleIn;
+        var curOut = bl ? BlenderAxisMath.ModelLocalToBlender(pt.HandleOut) : pt.HandleOut;
+        var nextP = new Vector3(Parse(tbPosX.Text, curP.X), Parse(tbPosY.Text, curP.Y), Parse(tbPosZ.Text, curP.Z));
+        var nextIn = new Vector3(Parse(tbInX.Text, curIn.X), Parse(tbInY.Text, curIn.Y), Parse(tbInZ.Text, curIn.Z));
+        var nextOut = new Vector3(Parse(tbOutX.Text, curOut.X), Parse(tbOutY.Text, curOut.Y), Parse(tbOutZ.Text, curOut.Z));
+        pt.Position = bl ? BlenderAxisMath.BlenderToModelLocal(nextP) : nextP;
+        pt.HandleIn = bl ? BlenderAxisMath.BlenderToModelLocal(nextIn) : nextIn;
+        pt.HandleOut = bl ? BlenderAxisMath.BlenderToModelLocal(nextOut) : nextOut;
         pt.Size = MathF.Max(0.25f, Parse(tbSize.Text, pt.Size));
         pt.TiltDeg = Parse(tbTilt.Text, pt.TiltDeg);
-        pt.HandleInX = Parse(tbInX.Text, pt.HandleInX);
-        pt.HandleInY = Parse(tbInY.Text, pt.HandleInY);
-        pt.HandleInZ = Parse(tbInZ.Text, pt.HandleInZ);
-        pt.HandleOutX = Parse(tbOutX.Text, pt.HandleOutX);
-        pt.HandleOutY = Parse(tbOutY.Text, pt.HandleOutY);
-        pt.HandleOutZ = Parse(tbOutZ.Text, pt.HandleOutZ);
         CommitData();
     }
 }

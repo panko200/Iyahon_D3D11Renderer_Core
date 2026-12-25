@@ -26,6 +26,9 @@ internal sealed class ObjModelData
     public Vector3 BoundsMin { get; init; }
     public Vector3 BoundsMax { get; init; }
     public Vector3[]? BoundingSupportPoints { get; init; }
+    public bool HasRefBounds { get; init; }
+    public Vector3 RefBoundsMin { get; init; }
+    public Vector3 RefBoundsMax { get; init; }
     public bool NormalizeSize { get; init; } = true;
     public bool GroundToOrigin { get; init; } = false;
     public float UnitScale { get; init; } = 100f;
@@ -44,6 +47,15 @@ internal sealed class ObjModelData
     public string? EmbeddedMeshData { get; set; }
     public Model3D.Noise3DParameters Noise3D { get; set; }
     public ID3D11Buffer? SmoothNormalBuffer { get; set; }
+    public Model3D.ModelVertex[]? CpuVertices { get; init; }
+    public uint[]? CpuIndices { get; init; }
+    public ulong DeformSignature { get; set; }
+    public ulong PartMaskSignature { get; set; }
+    public long GeometryUniqueId { get; set; }
+    internal Func<Model3D.ModelVertex[]?>? ResolveCpuVertices { get; set; }
+
+    internal Model3D.ModelVertex[]? GetResolvedCpuVertices()
+        => ResolveCpuVertices?.Invoke() ?? CpuVertices;
 
     public ObjModelData WithCachedModel(Model3D.CachedGpuModel cached)
     {
@@ -132,8 +144,13 @@ internal struct ObjPartRenderInfo
     public float Roughness;
     public Vector4 EmissiveColor;
     public bool ForceOpaque;
+    public float AlphaCutoff;
     public bool CullBackface;
     public bool DisableShadow;
+    public string? PartName;
+    public string? PartGroupName;
+    public bool HasPartTransform;
+    public Matrix4x4 PartLocalTransform;
 
     // ── 拡張 Principled BSDF PBR ──
     public float CoatWeight;

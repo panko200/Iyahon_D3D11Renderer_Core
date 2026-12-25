@@ -27,19 +27,37 @@ public class ExtrusionD3DVideoEffect : VideoEffectBase, ID3DVideoEffect
 
     // ── パラメータ ──
 
-    [Display(GroupName = "D3D押し出し", Name = "厚み", Description = "押し出しの厚み（ピクセル）です。")]
+    [Display(GroupName = "D3D押し出し", Name = "描画方式", Description = "押し出しの描画方式です。レイマーチング選択時でもモディファイアやメッシュ変形が適用されている場合は自動で3Dメッシュ作成に切り替わります。", Order = 5)]
+    [EnumComboBox]
+    public ExtrusionRenderMode RenderMode
+    {
+        get => _renderMode;
+        set => Set(ref _renderMode, value);
+    }
+    private ExtrusionRenderMode _renderMode = ExtrusionRenderMode.Raymarch;
+
+    [Display(GroupName = "D3D押し出し", Name = "厚み", Description = "押し出しの厚み（ピクセル）です。", Order = 10)]
     [AnimationSlider("F0", "px", 0, 500)]
     public Animation Thickness { get; } = new Animation(100.0, 0, 10000);
 
-    [Display(GroupName = "D3D押し出し", Name = "ライティング強度", Description = "簡易ライティングの強度です。0で無効。")]
+    [Display(GroupName = "D3D押し出し", Name = "ライティング強度", Description = "簡易ライティングの強度です。0で無効。", Order = 20)]
     [AnimationSlider("F2", "", 0, 1)]
     public Animation LightIntensity { get; } = new Animation(0.5, 0, 1);
 
-    [Display(GroupName = "D3D押し出し", Name = "α閾値", Description = "立体化する際のα判定閾値です。小さいほど薄い部分も立体化されます。")]
+    [Display(GroupName = "D3D押し出し", Name = "α閾値", Description = "立体化する際のα判定閾値です。小さいほど薄い部分も立体化されます。", Order = 30)]
     [AnimationSlider("F2", "", 0, 1)]
     public Animation AlphaThreshold { get; } = new Animation(0.99, 0.001, 1);
 
-    [Display(GroupName = "D3D押し出し", Name = "側面", Description = "側面の種類です。")]
+    [Display(GroupName = "D3D押し出し", Name = "透過塗りつぶし", Description = "3Dメッシュ作成時、α閾値以上のピクセルの不透明度を255（完全不透明）、未満を0（透明）に二値化して元のテクスチャ解像度のまま貼り付けます。", Order = 35)]
+    [ToggleSlider]
+    public bool FillAlpha
+    {
+        get => _fillAlpha;
+        set => Set(ref _fillAlpha, value);
+    }
+    private bool _fillAlpha = true;
+
+    [Display(GroupName = "D3D押し出し", Name = "側面", Description = "側面の種類です。", Order = 40)]
     [EnumComboBox]
     public ExtrusionSideType SideType
     {
@@ -48,12 +66,12 @@ public class ExtrusionD3DVideoEffect : VideoEffectBase, ID3DVideoEffect
     }
     private ExtrusionSideType _sideType = ExtrusionSideType.Image;
 
-    [Display(GroupName = "D3D押し出し", Name = "減衰", Description = "側面の減衰の強さです。")]
+    [Display(GroupName = "D3D押し出し", Name = "減衰", Description = "側面の減衰の強さです。", Order = 50)]
     [AnimationSlider("F0", "%", 0, 100)]
     [ShowPropertyEditorWhen(nameof(SideType), ExtrusionSideType.Image)]
     public Animation Attenuation { get; } = new Animation(0, 0, 100);
 
-    [Display(GroupName = "D3D押し出し", Name = "側面色", Description = "側面の塗りつぶし色です。")]
+    [Display(GroupName = "D3D押し出し", Name = "側面色", Description = "側面の塗りつぶし色です。", Order = 60)]
     [ColorPicker]
     [ShowPropertyEditorWhen(nameof(SideType), ExtrusionSideType.Solid)]
     public Color SideColor
@@ -67,6 +85,8 @@ public class ExtrusionD3DVideoEffect : VideoEffectBase, ID3DVideoEffect
     {
         if (effect is ExtrusionD3DEffect extrusion)
         {
+            extrusion.RenderMode = RenderMode;
+            extrusion.FillAlpha = FillAlpha;
             extrusion.Thickness = (float)Thickness.GetValue(frame, length, fps);
             extrusion.LightIntensity = (float)LightIntensity.GetValue(frame, length, fps);
             extrusion.AlphaThreshold = (float)AlphaThreshold.GetValue(frame, length, fps);

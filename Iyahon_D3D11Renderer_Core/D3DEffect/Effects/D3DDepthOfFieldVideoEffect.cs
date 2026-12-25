@@ -45,11 +45,23 @@ public class D3DDepthOfFieldVideoEffect : VideoEffectBase
     [AnimationSlider("F0", "px", 0, 30)]
     public Animation MaxBlur { get; } = new Animation(15, 0, 100);
 
+    [Display(GroupName = "ボケ形状 (Cycles)", Name = "絞り羽根枚数", Description = "ボケの多角形羽根数です（0=完全円形、3〜12=多角形ボケ）。")]
+    [AnimationSlider("F0", "枚", 0, 12)]
+    public Animation ApertureBlades { get; } = new Animation(0, 0, 12);
+
+    [Display(GroupName = "ボケ形状 (Cycles)", Name = "絞り回転", Description = "絞り羽根・アナモルフィックボケの回転角度（度）です。")]
+    [AnimationSlider("F1", "°", -180, 180)]
+    public Animation ApertureRotation { get; } = new Animation(0, -360, 360);
+
+    [Display(GroupName = "ボケ形状 (Cycles)", Name = "ボケ縦横比", Description = "ボケの縦横比率です（1.0=正円、>1.0で縦長映画風ボケ）。")]
+    [AnimationSlider("F2", "", 0.25, 4)]
+    public Animation AnamorphicRatio { get; } = new Animation(1, 0.25, 4);
+
     public override IVideoEffectProcessor CreateVideoEffect(IGraphicsDevicesAndContext devices)
         => new D3DPassthroughProcessor();
 
     protected override IEnumerable<IAnimatable> GetAnimatables() =>
-        new IAnimatable[] { FocusDistance, Aperture, FocusRange, NearBlurScale, FarBlurScale, MaxBlur };
+        new IAnimatable[] { FocusDistance, Aperture, FocusRange, NearBlurScale, FarBlurScale, MaxBlur, ApertureBlades, ApertureRotation, AnamorphicRatio };
 
     public override IEnumerable<string> CreateExoVideoFilters(int keyFrameIndex, ExoOutputDescription exoOutputDescription)
         => Array.Empty<string>();

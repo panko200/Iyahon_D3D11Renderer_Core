@@ -88,6 +88,24 @@ internal static class DepthSortRendererPatch
             _perItemEnabled.AddOrUpdate(item, new StrongBox<bool>(enabled));
     }
 
+    private static readonly ConditionalWeakTable<IVideoItem, StrongBox<bool>>
+        _perItemDisableLighting = new();
+
+    public static bool IsLightingDisabledForItem(IVideoItem item)
+    {
+        if (_perItemDisableLighting.TryGetValue(item, out var box))
+            return box.Value;
+        return false;
+    }
+
+    public static void SetLightingDisabledForItem(IVideoItem item, bool disabled)
+    {
+        if (_perItemDisableLighting.TryGetValue(item, out var box))
+            box.Value = disabled;
+        else
+            _perItemDisableLighting.AddOrUpdate(item, new StrongBox<bool>(disabled));
+    }
+
     private static Type? _timelineSourceType;
     private static FieldInfo? _timelineResourcesField;
     private static FieldInfo? _sceneField;
@@ -452,7 +470,15 @@ internal static class DepthSortRendererPatch
     }
 
     private static DrawDescription ConvertDrawDescForAxis(DrawDescription raw, bool useBlenderAxis)
-        => useBlenderAxis ? raw with { Draw = BlenderAxisMath.BlenderToWorld(raw.Draw) } : raw;
+    {
+        DepthSortRenderer.UnbakeCameraPerspective(raw.Camera, raw.PerspectiveDistance, out var cleanCam, out float perspDist);
+        return raw with
+        {
+            Draw = useBlenderAxis ? BlenderAxisMath.BlenderToWorld(raw.Draw) : raw.Draw,
+            Camera = cleanCam,
+            PerspectiveDistance = perspDist,
+        };
+    }
 
     private static void UpdatePostfix(object __instance, TimeSpan time, TimelineSourceUsage usage)
     {
@@ -467,6 +493,7 @@ internal static class DepthSortRendererPatch
                 if (resources == null) return;
 
                 var scene = _sceneField?.GetValue(__instance);
+                Model3D.Rigging.TimelineLipSyncReader.RememberScene(scene);
                 GetSceneVideoInfo(scene, out int width, out int height, out double fpsDouble);
                 int fps = Math.Max(1, (int)Math.Round(fpsDouble));
                 long currentSceneFrame = ComputeSceneFrame(time, fps, scene);
@@ -562,6 +589,17 @@ internal static class DepthSortRendererPatch
                             atmosphereParams.FogEnd = a.FogEnd;
                             atmosphereParams.HeightFogStrength = a.HeightFogStrength;
                             atmosphereParams.HeightFogBaseY = a.HeightFogBaseY;
+                            atmosphereParams.FogMode = a.FogMode;
+                            atmosphereParams.HeightFogFalloff = a.HeightFogFalloff;
+                            atmosphereParams.FogScattering = a.FogScattering;
+                            atmosphereParams.FogAnisotropy = a.FogAnisotropy;
+                            atmosphereParams.FogBackgroundBlend = a.FogBackgroundBlend;
+                            atmosphereParams.VolumetricIntensity = a.VolumetricIntensity;
+                            atmosphereParams.VolumetricMaxDistance = a.VolumetricMaxDistance;
+                            atmosphereParams.VolumetricStepCount = a.VolumetricStepCount;
+                            atmosphereParams.VolumetricNoiseStrength = a.VolumetricNoiseStrength;
+                            atmosphereParams.VolumetricNoiseScale = a.VolumetricNoiseScale;
+                            atmosphereParams.VolumetricNoiseOffset = a.VolumetricNoiseOffset;
                         }
 
                         if (a.EnableGodRays)
@@ -579,6 +617,62 @@ internal static class DepthSortRendererPatch
                             envParams.Enabled = true;
                             envParams.UseBlenderAxis = true;
                         }
+
+                        if (e.FallbackPerspectiveDistance > 1f)
+                        {
+                            envParams.FallbackPerspectiveDistance = e.FallbackPerspectiveDistance;
+                        }
+
+                        if (e.PhysicsField.Wind.Enabled)
+                        {
+                            envParams.Enabled = true;
+                            envParams.PhysicsField = e.PhysicsField;
+                        }
+
+                        if (e.OverrideRenderEngine)
+                        {
+                            envParams.Enabled = true;
+                            envParams.OverrideRenderEngine = true;
+                            envParams.RenderEngine = e.RenderEngine;
+                            envParams.CyclesPreviewSamples = e.CyclesPreviewSamples;
+                            envParams.CyclesRenderSamples = e.CyclesRenderSamples;
+                            envParams.CyclesMaxBounces = e.CyclesMaxBounces;
+                            envParams.CyclesEnableDenoise = e.CyclesEnableDenoise;
+                            envParams.CyclesClampIndirect = e.CyclesClampIndirect;
+                            envParams.CyclesPreviewScale = e.CyclesPreviewScale;
+                            envParams.CyclesMaxDiffuseBounces = e.CyclesMaxDiffuseBounces;
+                            envParams.CyclesMaxGlossyBounces = e.CyclesMaxGlossyBounces;
+                            envParams.CyclesMaxTransmissionBounces = e.CyclesMaxTransmissionBounces;
+                            envParams.CyclesMaxTransparentBounces = e.CyclesMaxTransparentBounces;
+                            envParams.CyclesFilterGlossy = e.CyclesFilterGlossy;
+                            envParams.CyclesNoiseThreshold = e.CyclesNoiseThreshold;
+                            envParams.CyclesTransparentGlass = e.CyclesTransparentGlass;
+                            envParams.CyclesDenoiserMode = e.CyclesDenoiserMode;
+                            envParams.CyclesOidnDllPath = e.CyclesOidnDllPath;
+                            envParams.CyclesEnableMotionBlur = e.CyclesEnableMotionBlur;
+                            envParams.CyclesMotionBlurShutter = e.CyclesMotionBlurShutter;
+                            envParams.WorkbenchLighting = e.WorkbenchLighting;
+                            envParams.WorkbenchStudioPreset = e.WorkbenchStudioPreset;
+                            envParams.WorkbenchStudioRotation = e.WorkbenchStudioRotation;
+                            envParams.WorkbenchEnableSpecular = e.WorkbenchEnableSpecular;
+                            envParams.WorkbenchMatCapPreset = e.WorkbenchMatCapPreset;
+                            envParams.WorkbenchMatCapCustomPath = e.WorkbenchMatCapCustomPath;
+                            envParams.WorkbenchFlipMatCap = e.WorkbenchFlipMatCap;
+                            envParams.WorkbenchColorMode = e.WorkbenchColorMode;
+                            envParams.WorkbenchSingleColorLinear = e.WorkbenchSingleColorLinear;
+                            envParams.WorkbenchEnableShadow = e.WorkbenchEnableShadow;
+                            envParams.WorkbenchShadowIntensity = e.WorkbenchShadowIntensity;
+                            envParams.WorkbenchEnableCavity = e.WorkbenchEnableCavity;
+                            envParams.WorkbenchCavityType = e.WorkbenchCavityType;
+                            envParams.WorkbenchCavityRidge = e.WorkbenchCavityRidge;
+                            envParams.WorkbenchCavityValley = e.WorkbenchCavityValley;
+                            envParams.WorkbenchEnableOutline = e.WorkbenchEnableOutline;
+                            envParams.WorkbenchOutlineColorLinear = e.WorkbenchOutlineColorLinear;
+                            envParams.WorkbenchOutlineThickness = e.WorkbenchOutlineThickness;
+                            envParams.WorkbenchXRayAlpha = e.WorkbenchXRayAlpha;
+                            envParams.WorkbenchBackgroundMode = e.WorkbenchBackgroundMode;
+                            envParams.WorkbenchBackgroundColorLinear = e.WorkbenchBackgroundColorLinear;
+                        }
                     }
 
                     if (firstValidEnvCam.M44 != 0f)
@@ -591,7 +685,9 @@ internal static class DepthSortRendererPatch
                 if (frameLightEntries.Count > 0)
                     FinalizeCollectedLights(frameLightEntries, useBlenderAxis);
 
-                bool wantSkyboxOnly = envParams.OverrideEnvironmentMap && envParams.ShowSkybox;
+                var wbResolve = Workbench.WorkbenchRenderParams.Resolve(in envParams);
+                bool wantSkyboxOnly = (envParams.OverrideEnvironmentMap && envParams.ShowSkybox)
+                    || (wbResolve.Enabled && wbResolve.BackgroundMode == Workbench.WorkbenchBackgroundMode.SolidColor);
 
                 bool captureViewport = usage != TimelineSourceUsage.Exporting
                     && Viewport3DBridge.HasActiveViewports
@@ -653,6 +749,7 @@ internal static class DepthSortRendererPatch
                 var renderItems = new List<RenderItem>();
                 var builtInEntries = new List<(IVideoItem Item, DrawDescription DrawDesc, ObjModelData ModelData, string FilePath, string EmbeddedData, string ModData, long Frame, long Length, int? RenderItemIdx)>();
                 bool anySceneDependentMod = false;
+                Matrix4x4? cameraOverrideMatrix = null;
                 ID3D11Texture2D? resultTexture;
 
                 using (var renderSaver = ymmCtx != null ? new D3D11StateSaver(ymmCtx) : null)
@@ -669,24 +766,44 @@ internal static class DepthSortRendererPatch
                         long itemFrame = Math.Max(0, currentSceneFrame - item.Frame);
                         long itemLength = Math.Max(1, item.Length);
                         MaterialOverrideParameters itemMaterial = TryCollectMaterial(item, eisValue, itemFrame, itemLength, fps);
+                        CenterPoint3DParameters itemCenterPoint = TryCollectCenterPoint3D(item, eisValue, itemFrame, itemLength, fps, useBlenderAxis);
 
-                        if (TryGetBuiltInModelCapture(item, eisValue, out var modelPath, out var embData, out var modData, out var builtInModel) && builtInModel != null)
+                        var firstEsoForRig = esoList[0];
+                        var rawDrawDescForRig = firstEsoForRig != null
+                            ? _esoDrawDescProp!.GetValue(firstEsoForRig) as DrawDescription
+                            : null;
+                        if (TryGetBuiltInModelCapture(
+                                item, eisValue,
+                                out var modelPath, out var embData, out var modData, out var builtInModel,
+                                devices.D3D.Device, devices.D3D.DeviceContext,
+                                scene, time, currentSceneFrame, fps,
+                                rawDrawDescForRig, itemCenterPoint, useBlenderAxis,
+                                envParams.PhysicsField.Wind)
+                            && builtInModel != null)
                         {
-                            if (!Viewport3D.Modifiers.MeshModifierStack.HasSceneDependentModifiers(modData) &&
+                            string effectiveModData = MergeAnimatedModifiers(item, eisValue, modData, itemFrame, itemLength, fps, useBlenderAxis);
+                            if (itemCenterPoint.Enabled && !string.IsNullOrEmpty(effectiveModData))
+                            {
+                                Vector3 mirrorOrigin = DepthSortRenderer.ComputeObjMirrorOrigin(builtInModel, in itemCenterPoint, useBlenderAxis);
+                                effectiveModData = Viewport3D.Modifiers.MeshModifierStack.WithMirrorOrigin(effectiveModData, mirrorOrigin);
+                            }
+
+                            if (!Viewport3D.Modifiers.MeshModifierStack.HasSceneDependentModifiers(effectiveModData) &&
                                 (builtInModel.HasDisposedResources() ||
+                                 Viewport3D.Modifiers.MeshModifierStack.HasTimeDependentModifiers(effectiveModData) ||
                                  !string.Equals(builtInModel.EmbeddedMeshData ?? string.Empty, embData, StringComparison.Ordinal) ||
-                                 !string.Equals(builtInModel.ModifierStackData ?? string.Empty, modData, StringComparison.Ordinal)))
+                                 !string.Equals(builtInModel.ModifierStackData ?? string.Empty, effectiveModData, StringComparison.Ordinal)))
                             {
                                 int maxTexSize = (int)D3D11RendererSettings.Default.ModelMaxTextureSize;
                                 var evalTime = new Viewport3D.Shading.ShaderEvalTime(itemFrame, itemLength, fps);
                                 CachedGpuModel? rebuilt = null;
-                                if (Viewport3D.Modifiers.MeshModifierStack.HasAnyEnabledModifiers(modData))
+                                if (Viewport3D.Modifiers.MeshModifierStack.HasAnyEnabledModifiers(effectiveModData))
                                 {
                                     rebuilt = ModelGpuCache.GetOrBuildWithModifiersAtTime(
                                         devices.D3D.Device, devices.D3D.DeviceContext,
                                         embData, modelPath,
                                         builtInModel.ProceduralCacheKey, builtInModel.ProceduralMeshFactory,
-                                        modData, null, -1, Matrix4x4.Identity, maxTexSize, evalTime);
+                                        effectiveModData, null, -1, Matrix4x4.Identity, maxTexSize, evalTime);
                                 }
                                 else if (!string.IsNullOrWhiteSpace(embData))
                                 {
@@ -710,7 +827,7 @@ internal static class DepthSortRendererPatch
                                 {
                                     builtInModel = builtInModel.WithCachedModel(rebuilt);
                                     builtInModel.EmbeddedMeshData = embData;
-                                    builtInModel.ModifierStackData = modData;
+                                    builtInModel.ModifierStackData = effectiveModData;
                                 }
                             }
 
@@ -737,19 +854,22 @@ internal static class DepthSortRendererPatch
                                         Opacity = (float)drawDesc.Opacity,
                                         Layer = item.Layer,
                                         ObjModels = new List<ObjModelData> { builtInModel },
+                                        D3DVideoEffect = FindEnabledParticleVideoEffect(item, eisValue),
                                         OriginalItem = item,
                                         ItemFrame = itemFrame,
                                         ItemLength = itemLength,
                                         Fps = fps,
                                         Material = itemMaterial,
+                                        CenterPoint3D = itemCenterPoint,
                                         UseBlenderAxis = useBlenderAxis,
+                                        DisableLighting = IsLightingDisabledForItem(item),
                                     });
                                 }
 
-                                if (Viewport3D.Modifiers.MeshModifierStack.HasSceneDependentModifiers(modData))
+                                if (Viewport3D.Modifiers.MeshModifierStack.HasSceneDependentModifiers(effectiveModData))
                                     anySceneDependentMod = true;
 
-                                builtInEntries.Add((item, drawDesc, builtInModel, modelPath, embData, modData, itemFrame, itemLength, riIdx));
+                                builtInEntries.Add((item, drawDesc, builtInModel, modelPath, embData, effectiveModData, itemFrame, itemLength, riIdx));
                                 continue;
                             }
                         }
@@ -778,19 +898,25 @@ internal static class DepthSortRendererPatch
                                         Opacity = (float)drawDesc.Opacity,
                                         Layer = item.Layer,
                                         ObjModels = objModels,
+                                        D3DVideoEffect = FindEnabledParticleVideoEffect(item, eisValue),
                                         OriginalItem = item,
                                         ItemFrame = itemFrame,
                                         ItemLength = itemLength,
                                         Fps = fps,
                                         Material = itemMaterial,
+                                        CenterPoint3D = itemCenterPoint,
                                         UseBlenderAxis = useBlenderAxis,
+                                        DisableLighting = IsLightingDisabledForItem(item),
                                     });
                                     continue;
                                 }
                             }
                         }
 
-                        ID3DVideoEffect? d3dVideoEffect = FindEnabledD3DVideoEffect(item);
+                        ID3DVideoEffect? d3dVideoEffect = FindEnabledD3DVideoEffect(item, eisValue);
+                        D3DEffect.MeshDeform.Lattice3DData? itemLattice = TryCollectLattice3D(item, eisValue, itemFrame, itemLength, fps);
+                        string itemEffectModJson = CollectEffectModifiersJsonIfAny(
+                            item, eisValue, itemFrame, itemLength, fps, useBlenderAxis, out _);
 
                         foreach (object? eso in esoList)
                         {
@@ -847,7 +973,11 @@ internal static class DepthSortRendererPatch
                                 ItemLength = itemLength,
                                 Fps = fps,
                                 Material = itemMaterial,
+                                CenterPoint3D = itemCenterPoint,
+                                Lattice = itemLattice,
+                                AnimatedModifierStackData = itemEffectModJson,
                                 UseBlenderAxis = useBlenderAxis,
+                                DisableLighting = IsLightingDisabledForItem(item),
                             });
                         }
                     }
@@ -855,13 +985,49 @@ internal static class DepthSortRendererPatch
                     if (anySceneDependentMod && builtInEntries.Count > 0)
                     {
                         int maxTexSize = (int)D3D11RendererSettings.Default.ModelMaxTextureSize;
-                        var sceneCtx = new Viewport3D.Modifiers.SceneModifierContext();
+                        HashSet<int>? geoTexLayers = null;
+                        bool anyAudioDep = false;
+                        for (int bi = 0; bi < builtInEntries.Count; bi++)
+                        {
+                            var be = builtInEntries[bi];
+                            if (!Viewport3D.Modifiers.MeshModifierStack.TryDeserialize(be.ModData, out var st)) continue;
+                            for (int mi = 0; mi < st.Items.Count; mi++)
+                            {
+                                var m = st.Items[mi];
+                                if (!m.Enabled || m.Type != Viewport3D.Modifiers.MeshModifierType.GeometryNodes) continue;
+                                var layers = Viewport3D.GeometryNodes.GeometryNodeGraph.GetReferencedLayerTextureLayersSerialized(m.GeometryNodesJson);
+                                for (int li = 0; li < layers.Count; li++)
+                                    (geoTexLayers ??= new()).Add(layers[li]);
+                                if (!anyAudioDep && Viewport3D.GeometryNodes.GeometryNodeGraph.HasAudioDependencySerialized(m.GeometryNodesJson))
+                                    anyAudioDep = true;
+                            }
+                        }
+                        if (geoTexLayers != null && geoTexLayers.Count > 0)
+                        {
+                            EnsureLayerTexturesRegistered(devices, dc, d2dItems, cached.Renderer, geoTexLayers);
+                        }
+
+                        var audioMetrics = anyAudioDep
+                            ? Viewport3D.GeometryNodes.TimelineAudioAnalyzer.SampleFromScene(scene, time, currentSceneFrame, fps)
+                            : null;
+                        Matrix4x4 resolvedSceneCam = ResolveSceneCameraMatrix(d3dItems, d2dItems, frameLightEntries, in envParams);
+
+                        var sceneCtx = new Viewport3D.Modifiers.SceneModifierContext
+                        {
+                            Device = devices.D3D.Device,
+                            DeviceContext = devices.D3D.DeviceContext,
+                            AudioMetrics = audioMetrics,
+                            SceneCameraMatrix = resolvedSceneCam,
+                        };
                         var entryWorlds = new Matrix4x4[builtInEntries.Count];
 
                         for (int bi = 0; bi < builtInEntries.Count; bi++)
                         {
                             var be = builtInEntries[bi];
-                            var dummyRi = new RenderItem { DrawDescription = be.DrawDesc, Srv = null, UseBlenderAxis = useBlenderAxis };
+                            var cp = be.RenderItemIdx is { } rIdx0
+                                ? renderItems[rIdx0].CenterPoint3D
+                                : TryCollectCenterPoint3D(be.Item, null, be.Frame, be.Length, fps, useBlenderAxis);
+                            var dummyRi = new RenderItem { DrawDescription = be.DrawDesc, Srv = null, UseBlenderAxis = useBlenderAxis, CenterPoint3D = cp };
                             var worldMat = DepthSortRenderer.BuildObjModelMatrix(dummyRi, be.ModelData);
                             entryWorlds[bi] = worldMat;
 
@@ -878,6 +1044,9 @@ internal static class DepthSortRendererPatch
                                 DisplayName = GetItemDisplayName(captured.Item, $"レイヤー {captured.Item.Layer}"),
                                 BaseKey = baseKey,
                                 ModelToWorld = worldMat,
+                                UnitPixelScale = MathF.Max(1e-4f, captured.ModelData.NormalizeSize
+                                    ? 200f * captured.ModelData.ModelScale
+                                    : captured.ModelData.UnitScale),
                                 ResolveBaseMesh = () => ModelGpuCache.GetOrLoadBaseEditableMesh(
                                     captured.EmbeddedData,
                                     captured.FilePath,
@@ -913,6 +1082,16 @@ internal static class DepthSortRendererPatch
                                 omList[0] = be.ModelData.WithCachedModel(resolved);
                             }
                         }
+
+                        if (sceneCtx.CameraOverrideMatrix is { } overrideCam)
+                        {
+                            cameraOverrideMatrix = overrideCam;
+                            envParams.FallbackCameraMatrix = overrideCam;
+                            for (int ri = 0; ri < renderItems.Count; ri++)
+                            {
+                                renderItems[ri].DrawDescription = renderItems[ri].DrawDescription with { Camera = overrideCam };
+                            }
+                        }
                     }
 
                     ApplyPostEffectsToRenderItems(renderItems, d3dItems);
@@ -925,6 +1104,8 @@ internal static class DepthSortRendererPatch
                     else
                     {
                         PrepareRequestedLayerTextures(devices, dc, d2dItems, renderItems, cached.Renderer);
+                        envParams.IsExporting = usage == TimelineSourceUsage.Exporting;
+                        envParams.SceneFrame = currentSceneFrame;
                         resultTexture = cached.Renderer.Render(devices, renderItems, frameLights, width, height, dofParams, atmosphereParams, envParams);
                         cached.Renderer.BakedTexturePool.EndFrame(frameSeq);
                     }
@@ -936,7 +1117,7 @@ internal static class DepthSortRendererPatch
                     PublishViewportSnapshot(
                         devices,
                         d3dItems, d2dItems, frameLights, frameLightEntries,
-                        width, height, fps, currentSceneFrame, in envParams);
+                        width, height, fps, currentSceneFrame, in envParams, cameraOverrideMatrix);
                 }
 
                 if (resultTexture == null) return;
@@ -1047,6 +1228,17 @@ internal static class DepthSortRendererPatch
             }
         }
         if (neededLayers == null || neededLayers.Count == 0) return;
+        EnsureLayerTexturesRegistered(devices, dc, d2dItems, renderer, neededLayers);
+    }
+
+    private static void EnsureLayerTexturesRegistered(
+        IGraphicsDevicesAndContext devices,
+        ID2D1DeviceContext dc,
+        List<(IVideoItem item, object eisValue)> d2dItems,
+        DepthSortRenderer renderer,
+        HashSet<int> neededLayers)
+    {
+        if (neededLayers.Count == 0) return;
 
         var d3dDev = devices.D3D.Device;
         foreach (int reqLayer in neededLayers)
@@ -1133,6 +1325,9 @@ internal static class DepthSortRendererPatch
                 dofParams.NearBlurScale = (float)dofEffect.NearBlurScale.GetValue(itemFrame, itemLength, fps) / 100f;
                 dofParams.FarBlurScale = (float)dofEffect.FarBlurScale.GetValue(itemFrame, itemLength, fps) / 100f;
                 dofParams.MaxBlur = (float)dofEffect.MaxBlur.GetValue(itemFrame, itemLength, fps);
+                dofParams.ApertureBlades = Math.Clamp((int)Math.Round(dofEffect.ApertureBlades.GetValue(itemFrame, itemLength, fps)), 0, 12);
+                dofParams.ApertureRotation = (float)dofEffect.ApertureRotation.GetValue(itemFrame, itemLength, fps);
+                dofParams.AnamorphicRatio = Math.Clamp((float)dofEffect.AnamorphicRatio.GetValue(itemFrame, itemLength, fps), 0.25f, 4.0f);
             }
         }
         catch (Exception ex)
@@ -1237,7 +1432,7 @@ internal static class DepthSortRendererPatch
             {
                 for (int i = 0; i < item.VideoEffects.Count; i++)
                 {
-                    if ((item.VideoEffects[i] is D3DOutlineVideoEffect or D3DRandomPlacementVideoEffect) &&
+                    if ((item.VideoEffects[i] is D3DOutlineVideoEffect or D3DRandomPlacementVideoEffect or D3DCenterPointVideoEffect or D3DModifierVideoEffect or D3DMeshDeformVideoEffect) &&
                         item.VideoEffects[i].IsEnabled)
                         return true;
                 }
@@ -1249,13 +1444,224 @@ internal static class DepthSortRendererPatch
                 {
                     var effObj = _tsepEffectItemProp.GetValue(pePair);
                     if ((effObj is D3DOutlineVideoEffect oe && oe.IsEnabled) ||
-                        (effObj is D3DRandomPlacementVideoEffect re && re.IsEnabled))
+                        (effObj is D3DRandomPlacementVideoEffect re && re.IsEnabled) ||
+                        (effObj is D3DCenterPointVideoEffect ce && ce.IsEnabled) ||
+                        (effObj is D3DModifierVideoEffect me && me.IsEnabled) ||
+                        (effObj is D3DMeshDeformVideoEffect md && md.IsEnabled))
                         return true;
                 }
             }
         }
         catch { }
         return false;
+    }
+
+    private static CenterPoint3DParameters TryCollectCenterPoint3D(
+        IVideoItem item,
+        object? eisValue,
+        long itemFrame,
+        long itemLength,
+        int fps,
+        bool useBlenderAxis)
+    {
+        try
+        {
+            D3DCenterPointVideoEffect? effect = null;
+            if (item.GetType().Name != "GroupItem" && item.VideoEffects != null)
+            {
+                for (int i = 0; i < item.VideoEffects.Count; i++)
+                {
+                    if (item.VideoEffects[i] is D3DCenterPointVideoEffect candidate && candidate.IsEnabled)
+                    {
+                        effect = candidate;
+                        break;
+                    }
+                }
+            }
+            if (effect == null && eisValue != null && _eisParentEffectsProp != null && _tsepEffectItemProp != null &&
+                _eisParentEffectsProp.GetValue(eisValue) is IEnumerable parentEffects)
+            {
+                foreach (object pePair in parentEffects)
+                {
+                    if (_tsepEffectItemProp.GetValue(pePair) is D3DCenterPointVideoEffect parentEff && parentEff.IsEnabled)
+                    {
+                        effect = parentEff;
+                        break;
+                    }
+                }
+            }
+            if (effect != null)
+                return effect.Evaluate(itemFrame, itemLength, fps, useBlenderAxis);
+        }
+        catch (Exception ex)
+        {
+            Log($"D3D中心位置取得エラー: {ex.Message}");
+        }
+        return default;
+    }
+
+    private static D3DEffect.MeshDeform.Lattice3DData? TryCollectLattice3D(
+        IVideoItem item,
+        object? eisValue,
+        long itemFrame,
+        long itemLength,
+        int fps)
+    {
+        try
+        {
+            if (item.GetType().Name != "GroupItem" && item.VideoEffects != null)
+            {
+                for (int i = 0; i < item.VideoEffects.Count; i++)
+                {
+                    if (item.VideoEffects[i] is D3DMeshDeformVideoEffect md && md.IsEnabled)
+                        return md.EvaluateLattice(itemFrame, itemLength, fps);
+                }
+            }
+            if (eisValue != null && _eisParentEffectsProp != null && _tsepEffectItemProp != null &&
+                _eisParentEffectsProp.GetValue(eisValue) is IEnumerable parentEffects)
+            {
+                foreach (object pePair in parentEffects)
+                {
+                    if (_tsepEffectItemProp.GetValue(pePair) is D3DMeshDeformVideoEffect parentMd && parentMd.IsEnabled)
+                        return parentMd.EvaluateLattice(itemFrame, itemLength, fps);
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static string SerializeModifierList(List<Viewport3D.Modifiers.MeshModifierItem> items, bool cloneItems = false)
+    {
+        if (items.Count == 0) return string.Empty;
+        var stack = new Viewport3D.Modifiers.MeshModifierStack();
+        for (int i = 0; i < items.Count; i++)
+        {
+            var m = cloneItems ? items[i].Clone() : items[i];
+            m.Id = Math.Max(1, stack.NextId++);
+            stack.Items.Add(m);
+        }
+        return stack.Serialize();
+    }
+
+    private static string CollectAnimatedModifiersJson(
+        IVideoItem item,
+        object? eisValue,
+        long itemFrame,
+        long itemLength,
+        int fps,
+        bool useBlenderAxis)
+        => CollectAnimatedModifiersJsonSplit(
+            item, eisValue, itemFrame, itemLength, fps, useBlenderAxis, out _);
+
+    private static string CollectAnimatedModifiersJsonSplit(
+        IVideoItem item,
+        object? eisValue,
+        long itemFrame,
+        long itemLength,
+        int fps,
+        bool useBlenderAxis,
+        out string parentOnlyModJson)
+    {
+        parentOnlyModJson = string.Empty;
+        try
+        {
+            var directList = new List<Viewport3D.Modifiers.MeshModifierItem>();
+            var parentList = new List<Viewport3D.Modifiers.MeshModifierItem>();
+            if (item.GetType().Name != "GroupItem" && item.VideoEffects != null)
+            {
+                for (int i = 0; i < item.VideoEffects.Count; i++)
+                {
+                    if (item.VideoEffects[i] is D3DModifierVideoEffect me && me.IsEnabled)
+                        me.AppendEvaluatedModifiers(directList, itemFrame, itemLength, fps, useBlenderAxis);
+                    else if (item.VideoEffects[i] is D3DMeshDeformVideoEffect md && md.IsEnabled)
+                        md.AppendEvaluatedModifier(directList, itemFrame, itemLength, fps);
+                }
+            }
+            if (eisValue != null && _eisParentEffectsProp != null && _tsepEffectItemProp != null &&
+                _eisParentEffectsProp.GetValue(eisValue) is IEnumerable parentEffects)
+            {
+                foreach (object pePair in parentEffects)
+                {
+                    object? eff = _tsepEffectItemProp.GetValue(pePair);
+                    if (eff is D3DModifierVideoEffect parentMe && parentMe.IsEnabled)
+                        parentMe.AppendEvaluatedModifiers(parentList, itemFrame, itemLength, fps, useBlenderAxis);
+                    else if (eff is D3DMeshDeformVideoEffect parentMd && parentMd.IsEnabled)
+                        parentMd.AppendEvaluatedModifier(parentList, itemFrame, itemLength, fps);
+                }
+            }
+
+            parentOnlyModJson = SerializeModifierList(parentList);
+            if (directList.Count == 0 && parentList.Count == 0)
+                return string.Empty;
+
+            var combined = new List<Viewport3D.Modifiers.MeshModifierItem>(directList.Count + parentList.Count);
+            combined.AddRange(directList);
+            for (int i = 0; i < parentList.Count; i++)
+                combined.Add(parentList[i].Clone());
+            return SerializeModifierList(combined);
+        }
+        catch (Exception ex)
+        {
+            Log($"D3Dモディファイア統合エラー: {ex.Message}");
+            return string.Empty;
+        }
+    }
+
+    private static string CollectEffectModifiersJsonIfAny(
+        IVideoItem item,
+        object? eisValue,
+        long itemFrame,
+        long itemLength,
+        int fps,
+        bool useBlenderAxis,
+        out string parentOnlyModJson)
+    {
+        parentOnlyModJson = string.Empty;
+        if (!HasAnyEnabledD3DModifierEffect(item, eisValue))
+            return string.Empty;
+        return CollectAnimatedModifiersJsonSplit(
+            item, eisValue, itemFrame, itemLength, fps, useBlenderAxis, out parentOnlyModJson);
+    }
+
+    private static bool HasAnyEnabledD3DModifierEffect(IVideoItem item, object? eisValue)
+    {
+        try
+        {
+            if (item.GetType().Name != "GroupItem" && item.VideoEffects != null)
+            {
+                for (int i = 0; i < item.VideoEffects.Count; i++)
+                {
+                    if (item.VideoEffects[i] is D3DModifierVideoEffect me && me.IsEnabled && me.HasEnabledModifiers())
+                        return true;
+                }
+            }
+            if (eisValue != null && _eisParentEffectsProp != null && _tsepEffectItemProp != null &&
+                _eisParentEffectsProp.GetValue(eisValue) is IEnumerable parentEffects)
+            {
+                foreach (object pePair in parentEffects)
+                {
+                    if (_tsepEffectItemProp.GetValue(pePair) is D3DModifierVideoEffect parentMe &&
+                        parentMe.IsEnabled && parentMe.HasEnabledModifiers())
+                        return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static string MergeAnimatedModifiers(
+        IVideoItem item,
+        object? eisValue,
+        string staticModData,
+        long itemFrame,
+        long itemLength,
+        int fps,
+        bool useBlenderAxis)
+    {
+        string animatedModData = CollectAnimatedModifiersJson(item, eisValue, itemFrame, itemLength, fps, useBlenderAxis);
+        return Viewport3D.Modifiers.MeshModifierStack.MergeSerialized(staticModData, animatedModData);
     }
 
     private static OutlineParameters TryCollectOutline(IVideoItem item, object eisValue, long itemFrame, long itemLength, int fps)
@@ -1686,16 +2092,99 @@ internal static class DepthSortRendererPatch
         return shapeType == _modelShapePluginType || shapeType == _primitiveShapePluginType;
     }
 
-    private static ID3DVideoEffect? FindEnabledD3DVideoEffect(IVideoItem item)
+    private static ID3DVideoEffect? FindEnabledD3DVideoEffect(IVideoItem item, object? eisValue = null)
+    {
+        ID3DVideoEffect? modFallback = null;
+        ID3DVideoEffect? latticeFallback = null;
+
+        void CheckCandidate(object? ve)
+        {
+            if (ve is not ID3DVideoEffect candidate) return;
+            if (ve is IVideoEffect iv && !iv.IsEnabled) return;
+
+            if (ve is D3DModifierVideoEffect me)
+            {
+                if (me.HasEnabledModifiers())
+                    modFallback ??= candidate;
+            }
+            else if (ve is D3DMeshDeformVideoEffect)
+            {
+                latticeFallback ??= candidate;
+            }
+            else
+            {
+                // 最優先: Cube / Sphere / Extrusion 等
+                modFallback = candidate;
+                latticeFallback = candidate;
+            }
+        }
+
+        var videoEffects = item.VideoEffects;
+        if (videoEffects != null)
+        {
+            for (int vi = 0; vi < videoEffects.Count; vi++)
+            {
+                var ve = videoEffects[vi];
+                if (ve is ID3DVideoEffect candidate && ve.IsEnabled &&
+                    ve is not D3DModifierVideoEffect && ve is not D3DMeshDeformVideoEffect)
+                    return candidate;
+                CheckCandidate(ve);
+            }
+        }
+
+        if (eisValue != null && _eisParentEffectsProp != null && _tsepEffectItemProp != null)
+        {
+            try
+            {
+                if (_eisParentEffectsProp.GetValue(eisValue) is IEnumerable parentEffects)
+                {
+                    foreach (object pePair in parentEffects)
+                    {
+                        object? pe = _tsepEffectItemProp.GetValue(pePair);
+                        if (pe is ID3DVideoEffect pCandidate &&
+                            pe is not D3DModifierVideoEffect && pe is not D3DMeshDeformVideoEffect &&
+                            (pe is not IVideoEffect piv || piv.IsEnabled))
+                            return pCandidate;
+                        CheckCandidate(pe);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        return modFallback ?? latticeFallback;
+    }
+
+    private static ID3DVideoEffect? FindEnabledParticleVideoEffect(IVideoItem item, object? eisValue = null)
     {
         var videoEffects = item.VideoEffects;
-        if (videoEffects == null) return null;
-        for (int vi = 0; vi < videoEffects.Count; vi++)
+        if (videoEffects != null)
         {
-            var ve = videoEffects[vi];
-            if (ve is ID3DVideoEffect candidate && ve.IsEnabled)
-                return candidate;
+            for (int vi = 0; vi < videoEffects.Count; vi++)
+            {
+                if (videoEffects[vi] is D3DEffect.Effects.ParticleD3DVideoEffect pve && videoEffects[vi].IsEnabled)
+                    return pve;
+            }
         }
+
+        if (eisValue != null && _eisParentEffectsProp != null && _tsepEffectItemProp != null)
+        {
+            try
+            {
+                if (_eisParentEffectsProp.GetValue(eisValue) is IEnumerable parentEffects)
+                {
+                    foreach (object pePair in parentEffects)
+                    {
+                        object? pe = _tsepEffectItemProp.GetValue(pePair);
+                        if (pe is D3DEffect.Effects.ParticleD3DVideoEffect pve &&
+                            (pe is not IVideoEffect piv || piv.IsEnabled))
+                            return pve;
+                    }
+                }
+            }
+            catch { }
+        }
+
         return null;
     }
 
@@ -1715,7 +2204,17 @@ internal static class DepthSortRendererPatch
         out string filePath,
         out string embeddedMeshData,
         out string modifierStackData,
-        out ObjModelData? modelData)
+        out ObjModelData? modelData,
+        ID3D11Device? d3d = null,
+        ID3D11DeviceContext? ctx = null,
+        object? scene = null,
+        TimeSpan sceneTime = default,
+        long currentSceneFrame = 0,
+        int fps = 60,
+        DrawDescription? rawDrawDesc = null,
+        CenterPoint3DParameters centerPoint = default,
+        bool useBlenderAxis = false,
+        Lighting.SceneWindField sceneWind = default)
     {
         filePath = string.Empty;
         embeddedMeshData = string.Empty;
@@ -1743,7 +2242,57 @@ internal static class DepthSortRendererPatch
             filePath = modelSource.FilePath ?? string.Empty;
             embeddedMeshData = modelSource.EmbeddedMeshData ?? string.Empty;
             modifierStackData = modelSource.ModifierStackData ?? string.Empty;
-            modelData = modelSource.LastModelData;
+            if (d3d != null && ctx != null)
+            {
+                if (modelSource.NeedsRigRuntimeContext)
+                {
+                    Matrix4x4 worldMat = Matrix4x4.Identity;
+                    bool hasWorld = false;
+                    var baseMd = modelSource.BaseModelData;
+                    if (baseMd != null && rawDrawDesc != null)
+                    {
+                        var dd = ConvertDrawDescForAxis(rawDrawDesc, useBlenderAxis);
+                        var dummyRi = new RenderItem
+                        {
+                            DrawDescription = dd,
+                            Srv = null,
+                            UseBlenderAxis = useBlenderAxis,
+                            CenterPoint3D = centerPoint,
+                        };
+                        worldMat = DepthSortRenderer.BuildObjModelMatrix(dummyRi, baseMd);
+                        hasWorld = true;
+                    }
+
+                    Model3D.Rigging.LipSyncVowelWeights lip = default;
+                    if (modelSource.ActiveLipSyncMode != Model3D.Rigging.AutoLipSyncMode.Off && scene != null)
+                    {
+                        lip = Model3D.Rigging.TimelineLipSyncReader.SampleFromScene(
+                            scene, sceneTime, currentSceneFrame, fps,
+                            modelSource.ActiveLipSyncMode,
+                            modelSource.ActiveLipSyncCharacterName,
+                            modelSource.ActiveLipSyncGain);
+                    }
+
+                    var runtimeCtx = new Model3D.Rigging.RigRuntimeContext
+                    {
+                        SceneFrame = currentSceneFrame,
+                        Fps = fps,
+                        ModelWorldMatrix = worldMat,
+                        HasWorldMatrix = hasWorld,
+                        LipSync = lip,
+                        SceneWind = sceneWind,
+                    };
+                    modelData = modelSource.ResolveDeformedModelData(d3d, ctx, in runtimeCtx);
+                }
+                else
+                {
+                    modelData = modelSource.ResolveDeformedModelData(d3d, ctx);
+                }
+            }
+            else
+            {
+                modelData = modelSource.LastModelData;
+            }
             return modelData != null;
         }
         catch
@@ -1804,6 +2353,8 @@ internal static class DepthSortRendererPatch
                 SpotOuterAngle = srcLight.SpotOuterAngle,
                 AreaWidth = srcLight.AreaWidth,
                 AreaHeight = srcLight.AreaHeight,
+                AreaInnerAngle = srcLight.AreaInnerAngle,
+                AreaOuterAngle = srcLight.AreaOuterAngle,
                 CastShadow = srcLight.CastShadow,
                 ShadowIntensity = srcLight.ShadowIntensity,
                 ShadowBias = srcLight.ShadowBias,
@@ -1819,7 +2370,8 @@ internal static class DepthSortRendererPatch
                 var firstEso = esoList[0];
                 if (firstEso != null && _esoDrawDescProp?.GetValue(firstEso) is DrawDescription drawDesc)
                 {
-                    lightDrawDesc = drawDesc;
+                    DepthSortRenderer.UnbakeCameraPerspective(drawDesc.Camera, drawDesc.PerspectiveDistance, out var cleanLightCam, out float lightPerspDist);
+                    lightDrawDesc = drawDesc with { Camera = cleanLightCam, PerspectiveDistance = lightPerspDist };
                     collected.Position = drawDesc.Draw;
                 }
             }
@@ -1923,7 +2475,9 @@ internal static class DepthSortRendererPatch
             if (esoList != null && esoList.Count > 0 && esoList[0] != null
                 && _esoDrawDescProp?.GetValue(esoList[0]!) is DrawDescription drawDesc)
             {
-                cameraMatrix = drawDesc.Camera;
+                DepthSortRenderer.UnbakeCameraPerspective(drawDesc.Camera, drawDesc.PerspectiveDistance, out var cleanEnvCam, out float envPerspDist);
+                cameraMatrix = cleanEnvCam;
+                envData.FallbackPerspectiveDistance = envPerspDist;
             }
             return true;
         }
@@ -2029,11 +2583,14 @@ internal static class DepthSortRendererPatch
                     var camMatrix = renderItems.Count > 0
                         ? renderItems[0].DrawDescription.Camera
                         : (frameLightEntries[0].drawDesc?.Camera ?? Matrix4x4.Identity);
+                    float camPerspDist = renderItems.Count > 0
+                        ? (renderItems[0].DrawDescription.PerspectiveDistance ?? 1000f)
+                        : (frameLightEntries[0].drawDesc?.PerspectiveDistance ?? 1000f);
                     for (int l = 0; l < frameLightEntries.Count; l++)
                     {
                         var (lightItem, light, _) = frameLightEntries[l];
                         if (!light.ShowGizmo) continue;
-                        if (!DepthSortRenderer.TryComputeProjectedLightRect(light.Position, camMatrix, out var lightRect))
+                        if (!DepthSortRenderer.TryComputeProjectedLightRect(light.Position, camMatrix, out var lightRect, camPerspDist))
                             continue;
                         var lightQuad = DepthSortRenderer.RectToQuad(lightRect);
 
@@ -2073,11 +2630,14 @@ internal static class DepthSortRendererPatch
                     var camMatrix = renderItems.Count > 0
                         ? renderItems[0].DrawDescription.Camera
                         : (frameLightEntries[0].drawDesc?.Camera ?? Matrix4x4.Identity);
+                    float camPerspDist = renderItems.Count > 0
+                        ? (renderItems[0].DrawDescription.PerspectiveDistance ?? 1000f)
+                        : (frameLightEntries[0].drawDesc?.PerspectiveDistance ?? 1000f);
                     for (int l = 0; l < frameLightEntries.Count; l++)
                     {
                         var (lightItem, light, _) = frameLightEntries[l];
                         if (!light.ShowGizmo) continue;
-                        if (!DepthSortRenderer.TryComputeProjectedLightRect(light.Position, camMatrix, out var lightRect))
+                        if (!DepthSortRenderer.TryComputeProjectedLightRect(light.Position, camMatrix, out var lightRect, camPerspDist))
                             continue;
 
                         for (int i = 0; i < rects4.Count; i++)
@@ -2137,9 +2697,11 @@ internal static class DepthSortRendererPatch
         int height,
         int fps,
         long currentSceneFrame,
-        in EnvironmentParameters envParams)
+        in EnvironmentParameters envParams,
+        Matrix4x4? cameraOverrideMatrix = null)
     {
-        Matrix4x4 sceneCameraMatrix = ResolveSceneCameraMatrix(d3dItems, d2dItems, frameLightEntries, in envParams);
+        Matrix4x4 sceneCameraMatrix = cameraOverrideMatrix ?? ResolveSceneCameraMatrix(d3dItems, d2dItems, frameLightEntries, in envParams);
+        float scenePerspectiveDistance = ResolveScenePerspectiveDistance(d3dItems, d2dItems, frameLightEntries, in envParams);
 
         var snapshot = new ViewportSceneSnapshot
         {
@@ -2149,6 +2711,7 @@ internal static class DepthSortRendererPatch
             Fps = fps,
             CurrentFrame = currentSceneFrame,
             SceneCameraMatrix = sceneCameraMatrix,
+            ScenePerspectiveDistance = scenePerspectiveDistance,
             Environment = envParams,
         };
         snapshot.Lights.AddRange(frameLights);
@@ -2235,8 +2798,9 @@ internal static class DepthSortRendererPatch
             long itemFrame = Math.Max(0, currentSceneFrame - item.Frame);
             long itemLength = Math.Max(1, item.Length);
             var baseline = CaptureAnimBaseline(item, itemFrame, itemLength, fps);
+            CenterPoint3DParameters itemCenterPoint = TryCollectCenterPoint3D(item, eisValue, itemFrame, itemLength, fps, useBlender);
 
-            if (TryGetBuiltInModelCapture(item, eisValue, out var modelPath, out var embeddedMeshData, out _, out var builtInModel)
+            if (TryGetBuiltInModelCapture(item, eisValue, out var modelPath, out var embeddedMeshData, out var staticModData, out var builtInModel)
                 && builtInModel != null)
             {
                 var firstEso = esoList[0];
@@ -2244,7 +2808,16 @@ internal static class DepthSortRendererPatch
                 if (rawDrawDesc == null) continue;
                 var drawDesc = ConvertDrawDescForAxis(rawDrawDesc, useBlender);
 
+                string animatedModData = CollectAnimatedModifiersJsonSplit(
+                    item, eisValue, itemFrame, itemLength, fps, useBlender, out string parentModData);
+                string effectiveModData = Viewport3D.Modifiers.MeshModifierStack.MergeSerialized(staticModData, animatedModData);
+                if (itemCenterPoint.Enabled && !string.IsNullOrEmpty(effectiveModData))
+                {
+                    Vector3 mirrorOrigin = DepthSortRenderer.ComputeObjMirrorOrigin(builtInModel, in itemCenterPoint, useBlender);
+                    effectiveModData = Viewport3D.Modifiers.MeshModifierStack.WithMirrorOrigin(effectiveModData, mirrorOrigin);
+                }
                 MaterialOverrideParameters itemMaterial = TryCollectMaterial(item, eisValue, itemFrame, itemLength, fps);
+                var builtInParticleVe = FindEnabledParticleVideoEffect(item, eisValue);
                 string fallbackName = string.IsNullOrWhiteSpace(modelPath)
                     ? "3Dモデル"
                     : Path.GetFileName(modelPath);
@@ -2260,9 +2833,17 @@ internal static class DepthSortRendererPatch
                     ItemLength = itemLength,
                     Fps = fps,
                     Opacity = (float)drawDesc.Opacity,
-                    ModelSpec = ViewportModelSpec.FromObjModelDataWithMesh(modelPath, builtInModel, embeddedMeshData),
+                    ModelSpec = ViewportModelSpec.FromObjModelDataWithMesh(
+                        modelPath, builtInModel, embeddedMeshData, effectiveModData, staticModData, animatedModData, parentModData,
+                        item is ShapeItem shapeItemForSk && shapeItemForSk.ShapeParameter is ID3DModelTransformParameter skParam ? skParam.CustomShapeKeysData : string.Empty,
+                        item is ShapeItem shapeItemForSk2 && shapeItemForSk2.ShapeParameter is ID3DModelTransformParameter skParam2 ? skParam2.EvaluateShapeKeyWeights(itemFrame, itemLength, fps) : null,
+                        item is ShapeItem shapeItemForRig && shapeItemForRig.ShapeParameter is ID3DModelTransformParameter rigParam ? rigParam.CustomRigData : string.Empty),
+                    D3DEffectId = builtInParticleVe?.D3DEffectId,
+                    D3DVideoEffect = builtInParticleVe,
                     Material = itemMaterial,
+                    CenterPoint3D = itemCenterPoint,
                     UsesBlenderAxis = useBlender,
+                    DisableLighting = IsLightingDisabledForItem(item),
                     CapturedAnimPos = baseline.Pos,
                     CapturedAnimZoom = baseline.Zoom,
                     CapturedAnimRotZ = baseline.RotZ,
@@ -2273,7 +2854,10 @@ internal static class DepthSortRendererPatch
                 continue;
             }
 
-            ID3DVideoEffect? d3dVideoEffect = FindEnabledD3DVideoEffect(item);
+            ID3DVideoEffect? d3dVideoEffect = FindEnabledD3DVideoEffect(item, eisValue);
+            D3DEffect.MeshDeform.Lattice3DData? itemLattice = TryCollectLattice3D(item, eisValue, itemFrame, itemLength, fps);
+            string itemEffectModJson = CollectEffectModifiersJsonIfAny(
+                item, eisValue, itemFrame, itemLength, fps, useBlender, out string parentEffectModJson);
 
             for (int eIdx = 0; eIdx < esoList.Count; eIdx++)
             {
@@ -2312,7 +2896,12 @@ internal static class DepthSortRendererPatch
                     D3DVideoEffect = d3dVideoEffect,
                     SharedTexture = sharedTex,
                     PartIndex = eIdx,
+                    CenterPoint3D = itemCenterPoint,
+                    Lattice = itemLattice,
+                    AnimatedModifierStackData = itemEffectModJson,
+                    ParentAnimatedModifierStackData = parentEffectModJson,
                     UsesBlenderAxis = useBlender,
+                    DisableLighting = IsLightingDisabledForItem(item),
                     CapturedAnimPos = baseline.Pos,
                     CapturedAnimZoom = baseline.Zoom,
                     CapturedAnimRotZ = baseline.RotZ,
@@ -2339,18 +2928,20 @@ internal static class DepthSortRendererPatch
 
         for (int i = 0; i < frameLightEntries.Count; i++)
         {
-            var cam = frameLightEntries[i].drawDesc?.Camera;
-            if (cam.HasValue)
+            var rawCam = frameLightEntries[i].drawDesc?.Camera;
+            if (rawCam.HasValue)
             {
-                if (cam.Value != Matrix4x4.Identity) return cam.Value;
-                firstFound ??= cam.Value;
+                DepthSortRenderer.UnbakeCameraPerspective(rawCam.Value, null, out var cleanCam, out _);
+                if (cleanCam != Matrix4x4.Identity) return cleanCam;
+                firstFound ??= cleanCam;
             }
         }
 
         if (envParams.FallbackCameraMatrix.M44 != 0f)
         {
-            if (envParams.FallbackCameraMatrix != Matrix4x4.Identity) return envParams.FallbackCameraMatrix;
-            firstFound ??= envParams.FallbackCameraMatrix;
+            DepthSortRenderer.UnbakeCameraPerspective(envParams.FallbackCameraMatrix, null, out var cleanFb, out _);
+            if (cleanFb != Matrix4x4.Identity) return cleanFb;
+            firstFound ??= cleanFb;
         }
 
         return firstFound ?? Matrix4x4.Identity;
@@ -2367,16 +2958,67 @@ internal static class DepthSortRendererPatch
             if (esoList == null || esoList.Count == 0 || esoList[0] == null) continue;
             if (_esoDrawDescProp?.GetValue(esoList[0]!) is DrawDescription dd)
             {
-                if (dd.Camera != Matrix4x4.Identity)
+                DepthSortRenderer.UnbakeCameraPerspective(dd.Camera, dd.PerspectiveDistance, out var cleanCam, out _);
+                if (cleanCam != Matrix4x4.Identity)
                 {
-                    nonIdentity = dd.Camera;
+                    nonIdentity = cleanCam;
                     return true;
                 }
-                firstFound ??= dd.Camera;
+                firstFound ??= cleanCam;
             }
         }
         nonIdentity = Matrix4x4.Identity;
         return false;
+    }
+
+    private static float ResolveScenePerspectiveDistance(
+        List<(IVideoItem item, object eisValue)> d3dItems,
+        List<(IVideoItem item, object eisValue)> d2dItems,
+        List<(IVideoItem item, LightData light, DrawDescription? drawDesc)> frameLightEntries,
+        in EnvironmentParameters envParams)
+    {
+        static bool TryFindNonDefault(List<(IVideoItem item, object eisValue)> list, ref float firstValid, out float nonDefault)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                var esoList = _effectedSourceOutputsField?.GetValue(list[i].eisValue) as IList;
+                if (esoList == null || esoList.Count == 0 || esoList[0] == null) continue;
+                if (_esoDrawDescProp?.GetValue(esoList[0]!) is DrawDescription dd)
+                {
+                    DepthSortRenderer.UnbakeCameraPerspective(dd.Camera, dd.PerspectiveDistance, out _, out float pd);
+                    if (pd > 1f)
+                    {
+                        if (MathF.Abs(pd - 1000f) > 0.01f)
+                        {
+                            nonDefault = pd;
+                            return true;
+                        }
+                        if (firstValid <= 1f) firstValid = pd;
+                    }
+                }
+            }
+            nonDefault = 1000f;
+            return false;
+        }
+
+        float firstValid = 0f;
+        if (TryFindNonDefault(d3dItems, ref firstValid, out var nd)) return nd;
+        if (TryFindNonDefault(d2dItems, ref firstValid, out nd)) return nd;
+        for (int i = 0; i < frameLightEntries.Count; i++)
+        {
+            if (frameLightEntries[i].drawDesc is { } ldd)
+            {
+                DepthSortRenderer.UnbakeCameraPerspective(ldd.Camera, ldd.PerspectiveDistance, out _, out float pd);
+                if (pd > 1f)
+                {
+                    if (MathF.Abs(pd - 1000f) > 0.01f) return pd;
+                    if (firstValid <= 1f) firstValid = pd;
+                }
+            }
+        }
+        if (envParams.FallbackPerspectiveDistance > 1f)
+            return envParams.FallbackPerspectiveDistance;
+        return firstValid > 1f ? firstValid : 1000f;
     }
 
     private static (Vector3 Pos, float Zoom, float RotZ, Vector3 EffRot, bool HasEff) CaptureAnimBaseline(

@@ -12,8 +12,23 @@ namespace Iyahon_D3D11Renderer_Core.Model3D;
 
 internal sealed class D3DPrimitiveShapeSource : IShapeSource, ID3DBuiltInModelSource
 {
+    private sealed class PendingRigState
+    {
+        public required CachedGpuModel CachedModel { get; init; }
+        public required ObjModelData BaseModelData { get; init; }
+        public required string CustomRigData { get; init; }
+        public required System.Collections.Generic.Dictionary<string, Rigging.BoneLocalTransform>? BonePose { get; init; }
+        public required float RigWeight { get; init; }
+        public required bool NeedsDeform { get; init; }
+    }
+
     private readonly IGraphicsDevicesAndContext _devices;
     private readonly D3DPrimitiveShapeParameter _parameter;
+    private readonly Rigging.RigDeformBuffer _rigDeformBuf = new();
+    private System.Collections.Generic.IReadOnlyDictionary<string, Rigging.BoneLocalTransform>? _lastBonePose;
+    private float _lastRigWeight = 1f;
+    private volatile PendingRigState? _pendingRigState;
+    private ObjModelData? _lastDeformedModelData;
     private ID2D1CommandList? _commandList;
     private ID2D1SolidColorBrush? _transparentBrush;
     private Vortice.RawRectF _currentLocalBounds;
@@ -24,7 +39,86 @@ internal sealed class D3DPrimitiveShapeSource : IShapeSource, ID3DBuiltInModelSo
     string ID3DBuiltInModelSource.FilePath => string.Empty;
     string ID3DBuiltInModelSource.EmbeddedMeshData => _parameter.EmbeddedMeshData;
     string ID3DBuiltInModelSource.ModifierStackData => _parameter.ModifierStackData;
+    string ID3DBuiltInModelSource.PartVisibilityData => _parameter.PartVisibilityData;
+    string ID3DBuiltInModelSource.CustomRigData => _parameter.CustomRigData;
+    System.Collections.Generic.IReadOnlyDictionary<string, Rigging.BoneLocalTransform>? ID3DBuiltInModelSource.LastBonePose => _lastBonePose;
+    float ID3DBuiltInModelSource.LastRigWeight => _lastRigWeight;
     ObjModelData? ID3DBuiltInModelSource.LastModelData => LastModelData;
+    ObjModelData? ID3DBuiltInModelSource.ResolveDeformedModelData(
+        Vortice.Direct3D11.ID3D11Device? d3d,
+        Vortice.Direct3D11.ID3D11DeviceContext? ctx)
+        => ResolveDeformedModelData(d3d, ctx);
+
+    internal ObjModelData? ResolveDeformedModelData(
+        Vortice.Direct3D11.ID3D11Device? d3d,
+        Vortice.Direct3D11.ID3D11DeviceContext? ctx)
+    {
+        var state = _pendingRigState;
+        if (state == null)
+            return LastModelData;
+
+        if (!state.NeedsDeform || d3d == null || ctx == null)
+        {
+            _lastDeformedModelData = null;
+            LastModelData = state.BaseModelData;
+            return state.BaseModelData;
+        }
+
+        if (_rigDeformBuf.TryDeform(
+                d3d, ctx, state.CachedModel, string.Empty,
+                System.Array.Empty<(string, float)>(),
+                state.BonePose, state.RigWeight,
+                out var dynVb, out var lazyCpuResolver, out ulong deformSig,
+                state.CustomRigData) && dynVb != null)
+        {
+            var prev = state.BaseModelData;
+            var deformed = new ObjModelData
+            {
+                VertexBuffer = dynVb,
+                IndexBuffer = prev.IndexBuffer,
+                Parts = prev.Parts,
+                BoundsMin = prev.BoundsMin,
+                BoundsMax = prev.BoundsMax,
+                BoundingSupportPoints = prev.BoundingSupportPoints,
+                HasRefBounds = prev.HasRefBounds,
+                RefBoundsMin = prev.RefBoundsMin,
+                RefBoundsMax = prev.RefBoundsMax,
+                ModelCenter = prev.ModelCenter,
+                ModelScale = prev.ModelScale,
+                IndexCount = prev.IndexCount,
+                CpuVertices = prev.CpuVertices,
+                CpuIndices = prev.CpuIndices,
+                ResolveCpuVertices = lazyCpuResolver,
+                NormalizeSize = prev.NormalizeSize,
+                GroundToOrigin = prev.GroundToOrigin,
+                UnitScale = prev.UnitScale,
+                LocalScale = prev.LocalScale,
+                LocalRotationDeg = prev.LocalRotationDeg,
+                TintColor = prev.TintColor,
+                OverrideMaterial = prev.OverrideMaterial,
+                OverrideMetallic = prev.OverrideMetallic,
+                OverrideRoughness = prev.OverrideRoughness,
+                EmissiveMultiplier = prev.EmissiveMultiplier,
+                CullBackface = prev.CullBackface,
+                SmoothNormalBuffer = null,
+                ProceduralCacheKey = prev.ProceduralCacheKey,
+                ProceduralMeshFactory = prev.ProceduralMeshFactory,
+                ModifierStackData = prev.ModifierStackData,
+                EmbeddedMeshData = prev.EmbeddedMeshData,
+                Noise3D = prev.Noise3D,
+                DeformSignature = deformSig,
+                PartMaskSignature = prev.PartMaskSignature,
+                GeometryUniqueId = prev.GeometryUniqueId,
+            };
+            _lastDeformedModelData = deformed;
+            LastModelData = deformed;
+            return deformed;
+        }
+
+        _lastDeformedModelData = null;
+        LastModelData = state.BaseModelData;
+        return state.BaseModelData;
+    }
 
     public ID2D1Image Output => _commandList ?? throw new InvalidOperationException("Update() が呼び出されていません。");
 
@@ -126,6 +220,8 @@ internal sealed class D3DPrimitiveShapeSource : IShapeSource, ID3DBuiltInModelSo
 
         if (cached == null)
         {
+            _pendingRigState = null;
+            _lastDeformedModelData = null;
             LastModelData = null;
             UpdateBoundsOutput(new Vortice.RawRectF(-100f, -100f, 100f, 100f));
             return;
@@ -141,7 +237,7 @@ internal sealed class D3DPrimitiveShapeSource : IShapeSource, ID3DBuiltInModelSo
             (float)_parameter.LocalRotY.GetValue(frame, length, fps),
             (float)_parameter.LocalRotZ.GetValue(frame, length, fps));
 
-        LastModelData = cached.CreateRenderData(
+        var baseModelData = cached.CreateRenderData(
             normalizeSize: _parameter.NormalizeSize,
             groundToOrigin: _parameter.GroundToOrigin,
             unitScale: _parameter.EffectiveUnitScale,
@@ -156,18 +252,49 @@ internal sealed class D3DPrimitiveShapeSource : IShapeSource, ID3DBuiltInModelSo
 
         if (_parameter.ShapeKind == D3DPrimitiveShapeKind.Noise3D)
         {
-            LastModelData.Noise3D = _parameter.BuildNoise3DAt(frame, length, fps, cached.BoundsMin, cached.BoundsMax);
+            baseModelData.Noise3D = _parameter.BuildNoise3DAt(frame, length, fps, cached.BoundsMin, cached.BoundsMax);
         }
 
-        LastModelData.ModifierStackData = modData;
-        LastModelData.EmbeddedMeshData = embedded;
+        baseModelData.ModifierStackData = modData;
+        baseModelData.EmbeddedMeshData = embedded;
+        baseModelData = ModelPartVisibilityStore.ApplyToModelData(baseModelData, _parameter.PartVisibilityData);
         if (!string.IsNullOrWhiteSpace(procKey) && procFactory != null)
         {
-            LastModelData.ProceduralCacheKey = procKey;
-            LastModelData.ProceduralMeshFactory = procFactory;
+            baseModelData.ProceduralCacheKey = procKey;
+            baseModelData.ProceduralMeshFactory = procFactory;
         }
 
-        UpdateBoundsOutput(DepthSortRenderer.ComputeLocalModelBoundsRect(LastModelData, BlenderAxisContext.IsBlenderAxisActive));
+        var effSkel = _parameter.ResolveEffectiveSkeleton(cached.Skeleton, cached.CpuVertices, cached.CpuIndices);
+        _parameter.EvaluateRigState(frame, length, fps, effSkel, null, out var bonePose, out float rigWeight, out _);
+        _lastBonePose = bonePose;
+        _lastRigWeight = rigWeight;
+        bool needsDeform = bonePose != null && bonePose.Count > 0 && effSkel != null && rigWeight > 1e-4f;
+
+        _pendingRigState = new PendingRigState
+        {
+            CachedModel = cached,
+            BaseModelData = baseModelData,
+            CustomRigData = _parameter.CustomRigData,
+            BonePose = bonePose,
+            RigWeight = rigWeight,
+            NeedsDeform = needsDeform,
+        };
+
+        if (!needsDeform)
+        {
+            _lastDeformedModelData = null;
+            LastModelData = baseModelData;
+        }
+        else if (LastModelData == null)
+        {
+            LastModelData = baseModelData;
+        }
+        else if (_lastDeformedModelData != null)
+        {
+            LastModelData = _lastDeformedModelData;
+        }
+
+        UpdateBoundsOutput(DepthSortRenderer.ComputeLocalModelBoundsRect(baseModelData, BlenderAxisContext.IsBlenderAxisActive));
     }
 
     private void UpdateBoundsOutput(Vortice.RawRectF boundsRect)
@@ -198,10 +325,13 @@ internal sealed class D3DPrimitiveShapeSource : IShapeSource, ID3DBuiltInModelSo
 
     public void Dispose()
     {
+        _rigDeformBuf.Dispose();
         _commandList?.Dispose();
         _commandList = null;
         _transparentBrush?.Dispose();
         _transparentBrush = null;
+        _pendingRigState = null;
+        _lastDeformedModelData = null;
         LastModelData = null;
     }
 }

@@ -81,6 +81,9 @@ public struct DofParameters
     public float NearBlurScale;
     public float FarBlurScale;
     public float MaxBlur;
+    public int ApertureBlades;
+    public float ApertureRotation;
+    public float AnamorphicRatio;
 }
 
 internal sealed class DepthSortRenderer : IDisposable
@@ -210,6 +213,11 @@ internal sealed class DepthSortRenderer : IDisposable
     private readonly DynamicStructuredBuffer<GpuLightData> _lightBuffer = new();
     private readonly DynamicStructuredBuffer<GpuShadowEntry> _shadowBuffer = new();
     private readonly BakedTexturePool _bakedTexturePool = new();
+    private Cycles.CyclesPathTracer? _cyclesPathTracer;
+    private Workbench.WorkbenchRenderer? _workbenchRenderer;
+    private Workbench.WorkbenchRenderParams _activeWorkbench;
+    private float _activePerspectiveDistance = 1000f;
+    private SceneWindField _activeSceneWind;
 
     private ID3D11BlendState? _blendStateOpaque;
     private ID3D11BlendState? _blendStateOpaqueMrt;
@@ -217,6 +225,7 @@ internal sealed class DepthSortRenderer : IDisposable
     private ID3D11BlendState? _blendStateOIT;
     private ID3D11BlendState? _blendStateResolve;
     private ID3D11BlendState? _blendStateFxaa;
+    private ID3D11BlendState? _blendStateAdditive;
 
     private ID3D11PixelShader? _psFxaa;
     private ID3D11PixelShader? _psSsaaResolve;
@@ -270,6 +279,8 @@ internal sealed class DepthSortRenderer : IDisposable
     public IntPtr DevicePointer => _d3dDevicePointer;
     public ID2D1Bitmap1? RenderTargetBitmap => _renderTargetBitmap;
     public BakedTexturePool BakedTexturePool => _bakedTexturePool;
+
+    private long _renderFrameSeq;
 
     public DepthSortRenderer()
     {
@@ -416,22 +427,27 @@ float4 ApplyQuadLighting(
     float3 straightSrgb = c.rgb / a;
     float3 albedoLinear = SrgbToLinearUnclamped(straightSrgb) * TintColor.rgb;
     float3 n = ResolveDoubleSidedNormal(input);
+    bool isUnlit = (MaterialParams.w < -0.5);
     float metallic = (MaterialParams.w > 0.5) ? MaterialParams.x : 0.0;
     float roughness = (MaterialParams.w > 0.5) ? MaterialParams.y : max(DefaultRoughness, 0.72);
     float clearcoat = (MaterialParams.w > 0.5) ? MaterialParams.z : 0.0;
 
     float2 dUv = input.UV * max(DetailParams.w, 0.001);
-    if (DetailParams.y > 0.5)
+    if (!isUnlit && DetailParams.y > 0.5)
     {
         n = PerturbNormalCotangent(n, input.WorldPos, dUv, gNormalMap.SampleLevel(gDetailSampler, dUv, 0), DetailParams.x);
     }
-    if (DetailParams.z > 0.5)
+    if (!isUnlit && DetailParams.z > 0.5)
     {
         ApplyRoughMetalSample(gRoughMetal.SampleLevel(gDetailSampler, dUv, 0), DetailParams.z, roughness, metallic);
     }
 
     float3 litLinear;
-    if (UseSimpleLight > 0.5)
+    if (isUnlit)
+    {
+        litLinear = albedoLinear;
+    }
+    else if (UseSimpleLight > 0.5)
     {
         litLinear = CalcSimpleLgtPbrEx(albedoLinear, n, input.WorldPos, metallic, roughness, clearcoat, 0.5);
     }
@@ -440,7 +456,7 @@ float4 ApplyQuadLighting(
         litLinear = CalcDynamicLgtPbrEx(albedoLinear, n, input.WorldPos, input.Pos.xy, metallic, roughness, clearcoat);
     }
 
-    if (EmissiveColor.w > 0.0)
+    if (EmissiveColor.w > 0.0 && (isUnlit || WbParams0.x < 0.5 || WbParams0.z < 0.5))
     {
         litLinear += EmissiveColor.rgb * EmissiveColor.w;
     }
@@ -1091,6 +1107,23 @@ float4 PS_Dof(PSInput input) : SV_Target
     {
         try
         {
+            ShaderBytecodeCache.PrecompileBatch(
+                new ShaderCompileSpec("Main_VS", MainShaderSource, "VS", "vs_5_0", "inline_shader"),
+                new ShaderCompileSpec("Main_PS_Opaque", MainShaderSource, "PS_Opaque", "ps_5_0", "inline_shader"),
+                new ShaderCompileSpec("Main_PS_ShadowAlpha", MainShaderSource, "PS_ShadowAlpha", "ps_5_0", "inline_shader"),
+                new ShaderCompileSpec("Main_PS_OIT", MainShaderSource, "PS_OIT", "ps_5_0", "inline_shader"),
+                new ShaderCompileSpec("Main_PS_Semi", MainShaderSource, "PS_SemiTrans", "ps_5_0", "inline_shader"),
+                new ShaderCompileSpec("Main_PS_SemiDepth", MainShaderSource, "PS_SemiTransDepthOnly", "ps_5_0", "inline_shader"),
+                new ShaderCompileSpec("Resolve_VS", ResolveShaderSource, "VS_Resolve", "vs_5_0", "inline_resolve"),
+                new ShaderCompileSpec("Resolve_PS", ResolveShaderSource, "PS_Resolve", "ps_5_0", "inline_resolve"),
+                new ShaderCompileSpec("Skybox_VS", SkyboxShaderSource, "VS_Skybox", "vs_5_0", "inline_skybox"),
+                new ShaderCompileSpec("Skybox_PS", SkyboxShaderSource, "PS_Skybox", "ps_5_0", "inline_skybox"),
+                new ShaderCompileSpec("Fxaa_VS", FxaaShaderSource.Source, "VS_Fxaa", "vs_5_0", "inline_fxaa"),
+                new ShaderCompileSpec("Fxaa_PS", FxaaShaderSource.Source, "PS_Fxaa", "ps_5_0", "inline_fxaa"),
+                new ShaderCompileSpec("Ssaa_PS", FxaaShaderSource.Source, "PS_SsaaResolve", "ps_5_0", "inline_fxaa"),
+                new ShaderCompileSpec("Dof_VS", DofShaderSource, "VS_Dof", "vs_5_0", "inline_dof"),
+                new ShaderCompileSpec("Dof_PS", DofShaderSource, "PS_Dof", "ps_5_0", "inline_dof"));
+
             var vsBytes = ShaderBytecodeCache.GetOrCompile("Main_VS", MainShaderSource, "VS", "vs_5_0", "inline_shader");
             var psOpaqueBytes = ShaderBytecodeCache.GetOrCompile("Main_PS_Opaque", MainShaderSource, "PS_Opaque", "ps_5_0", "inline_shader");
             var psShadowAlphaBytes = ShaderBytecodeCache.GetOrCompile("Main_PS_ShadowAlpha", MainShaderSource, "PS_ShadowAlpha", "ps_5_0", "inline_shader");
@@ -1312,6 +1345,22 @@ float4 PS_Dof(PSInput input) : SV_Target
                     RenderTargetWriteMask = ColorWriteEnable.All,
                 };
                 _blendStateFxaa = device.CreateBlendState(desc);
+            }
+
+            {
+                var desc = new BlendDescription { AlphaToCoverageEnable = false, IndependentBlendEnable = false };
+                desc.RenderTarget[0] = new RenderTargetBlendDescription
+                {
+                    IsBlendEnabled = true,
+                    SourceBlend = Blend.One,
+                    DestinationBlend = Blend.One,
+                    BlendOperation = BlendOperation.Add,
+                    SourceBlendAlpha = Blend.One,
+                    DestinationBlendAlpha = Blend.InverseSourceAlpha,
+                    BlendOperationAlpha = BlendOperation.Add,
+                    RenderTargetWriteMask = ColorWriteEnable.All,
+                };
+                _blendStateAdditive = device.CreateBlendState(desc);
             }
 
             _depthStateOpaque = device.CreateDepthStencilState(new DepthStencilDescription
@@ -1537,17 +1586,24 @@ float4 PS_Dof(PSInput input) : SV_Target
         EnvironmentParameters environment)
     {
         if (!_initialized || _rtv == null || _dsv == null) return null;
-        bool allowEmptyRender = environment.OverrideEnvironmentMap && environment.ShowSkybox;
+        var wbParams = Workbench.WorkbenchRenderer.Resolve(in environment);
+        bool allowEmptyRender = (environment.OverrideEnvironmentMap && environment.ShowSkybox)
+            || (wbParams.Enabled && wbParams.BackgroundMode == Workbench.WorkbenchBackgroundMode.SolidColor);
         if (items.Count == 0 && !allowEmptyRender) return null;
 
+        _renderFrameSeq++;
         PruneEffects();
 
         var d3d = devices.D3D.Device;
         var ctx = devices.D3D.DeviceContext;
         var settings = D3D11RendererSettings.Default;
 
+        _activeSceneWind = environment.PhysicsField.Wind;
+        float activePerspDist = ResolveScenePerspectiveDistance(items, in environment);
+        _activePerspectiveDistance = activePerspDist;
+
         // 1. 全アイテムの行列・法線行列・ワールドAABB/球・エフェクトを1回だけ事前準備
-        var preparedItems = PrepareRenderItems(d3d, ctx, items);
+        var preparedItems = PrepareRenderItems(d3d, ctx, items, in _activeSceneWind);
         if (preparedItems.Count == 0 && !allowEmptyRender) return null;
 
         List<PreparedRenderItem>? filteredItems = null;
@@ -1568,16 +1624,134 @@ float4 PS_Dof(PSInput input) : SV_Target
         }
         var mainPassItems = filteredItems ?? preparedItems;
 
-        Matrix4x4 cameraMatrix = preparedItems.Count > 0
-            ? preparedItems[0].Item.DrawDescription.Camera
-            : (environment.FallbackCameraMatrix.M44 != 0f ? environment.FallbackCameraMatrix : Matrix4x4.Identity);
+        Matrix4x4 cameraMatrix = LightManager.ResolveCameraMatrix(preparedItems, in environment.FallbackCameraMatrix);
 
         // 2. 光源＆シャドウのフレーム計画を1回だけ構築
-        var plan = LightManager.BuildFramePlan(activeLights, mainPassItems, screenWidth, screenHeight, in environment, in cameraMatrix);
+        var plan = LightManager.BuildFramePlan(activeLights, mainPassItems, screenWidth, screenHeight, in environment, in cameraMatrix, forceShadow: false, perspectiveDistance: _activePerspectiveDistance);
+
+        var cyclesParams = Cycles.CyclesPathTracer.ResolveParams(in environment);
+        if (cyclesParams.Enabled)
+        {
+            _shadowPool.OnFrameUnused();
+            _cyclesPathTracer ??= new Cycles.CyclesPathTracer();
+
+            var cyclesPlan = PrepareLightingPlanEnvironment(d3d, ctx, plan, in environment, out var cyclesEnvSrv, out var cyclesEnvSampler);
+            var cyclesHdrSrv = _cyclesPathTracer.Render(
+                d3d, ctx, mainPassItems, activeLights, in cyclesPlan, in environment,
+                in cameraMatrix, in dofParams, in atmosphere,
+                cyclesEnvSrv, cyclesEnvSampler, in cyclesParams,
+                screenWidth, screenHeight, _width, _height,
+                _activePerspectiveDistance);
+
+            if (cyclesHdrSrv != null && _rtv != null)
+            {
+                int cycVertStride = Marshal.SizeOf<Vertex>();
+                var postCyclesSrv = _postProcess.ApplyCyclesGodRays(
+                    d3d, ctx,
+                    cyclesHdrSrv, _cyclesPathTracer.NormalDepthSrv,
+                    _resolveInputLayout!, _resolveVertexBuffer!, cycVertStride,
+                    _samplerLinear!, _samplerPoint!,
+                    _blendStateFxaa!, _depthStateDisabled!, _rasterizerState!,
+                    _width, _height, screenWidth, screenHeight,
+                    in cameraMatrix, activeLights, in atmosphere,
+                    _activePerspectiveDistance);
+                _postProcess.ApplyBloomAndToneMap(
+                    d3d, ctx,
+                    postCyclesSrv, _rtv,
+                    _resolveInputLayout!, _resolveVertexBuffer!, cycVertStride,
+                    _samplerLinear!, _samplerPoint!,
+                    _blendStateFxaa!, _depthStateDisabled!, _rasterizerState!,
+                    _width, _height, _isHdrOutput);
+                return _renderTarget;
+            }
+        }
 
         // 3. 深度専用シャドウパス描画
         ctx.PSSetShaderResource(2, null!);
-        if (settings.EnableShadow && plan.ShadowJobs.Count > 0)
+        if (wbParams.Enabled)
+        {
+            bool wbWantShadow = wbParams.EnableShadow
+                && wbParams.ShadowIntensity > 0.001f
+                && wbParams.LightingMode != Workbench.WorkbenchLightingMode.Flat;
+            if (wbWantShadow && mainPassItems.Count > 0)
+            {
+                if (plan.ShadowJobs.Count == 0)
+                {
+                    bool rebuilt = false;
+                    if (wbParams.StudioPreset == Workbench.WorkbenchStudioPreset.SceneLights)
+                    {
+                        for (int li = 0; li < activeLights.Count; li++)
+                        {
+                            if (activeLights[li].CastShadow && activeLights[li].Intensity > 0.0001f)
+                            {
+                                plan = LightManager.BuildFramePlan(activeLights, mainPassItems, screenWidth, screenHeight, in environment, in cameraMatrix, forceShadow: true, perspectiveDistance: _activePerspectiveDistance);
+                                rebuilt = plan.ShadowJobs.Count > 0;
+                                break;
+                            }
+                        }
+                    }
+                    if (!rebuilt)
+                    {
+                        Vector3 dirCam;
+                        if (wbParams.LightingMode == Workbench.WorkbenchLightingMode.MatCap)
+                        {
+                            float flipX = wbParams.FlipMatCap ? -1f : 1f;
+                            dirCam = Vector3.Normalize(new Vector3(-0.45f * flipX, 0.55f, -0.70f));
+                        }
+                        else
+                        {
+                            float rotRad = wbParams.StudioRotationDeg * (MathF.PI / 180f);
+                            var baseDirCam = Vector3.Normalize(new Vector3(-0.54f, 0.48f, -0.69f));
+                            float sRot = MathF.Sin(rotRad);
+                            float cRot = MathF.Cos(rotRad);
+                            dirCam = Vector3.Normalize(new Vector3(
+                                baseDirCam.X * cRot + baseDirCam.Z * sRot,
+                                baseDirCam.Y,
+                                -baseDirCam.X * sRot + baseDirCam.Z * cRot));
+                        }
+
+                        Vector3 worldDir = dirCam;
+                        if (Matrix4x4.Invert(cameraMatrix, out var invCam))
+                        {
+                            Vector3 transformed = Vector3.TransformNormal(dirCam, invCam);
+                            if (transformed.LengthSquared() > 1e-6f)
+                                worldDir = Vector3.Normalize(transformed);
+                        }
+
+                        var wbVirtualLights = new[]
+                        {
+                            new LightData
+                            {
+                                Type = LightType.Directional,
+                                Direction = worldDir,
+                                Color = Vector3.One,
+                                Intensity = 1.0f,
+                                CastShadow = true,
+                                ShadowIntensity = 1.0f,
+                                ShadowBias = 0.0005f,
+                                ShadowNormalBias = 1.5f,
+                                ShadowSoftness = 0.25f,
+                            },
+                        };
+                        plan = LightManager.BuildFramePlan(wbVirtualLights, mainPassItems, screenWidth, screenHeight, in environment, in cameraMatrix, forceShadow: true, perspectiveDistance: _activePerspectiveDistance);
+                    }
+                }
+
+                if (plan.ShadowJobs.Count > 0)
+                {
+                    RenderShadowPass(d3d, ctx, mainPassItems, plan);
+                }
+                else
+                {
+                    _shadowPool.OnFrameUnused();
+                }
+            }
+            else
+            {
+                _shadowPool.OnFrameUnused();
+            }
+        }
+        else if (settings.EnableShadow && plan.ShadowJobs.Count > 0)
         {
             RenderShadowPass(d3d, ctx, mainPassItems, plan);
         }
@@ -1593,59 +1767,113 @@ float4 PS_Dof(PSInput input) : SV_Target
         // 4. ライティング定数バッファ & StructuredBuffer & 環境マップバインド
         bool hasEnvMap = UpdateAndBindLighting(d3d, ctx, plan, in environment);
 
-        // 5. メイン描画 (Linear HDR シーン + G-Buffer ターゲットへ描画: Standard or OIT)
-        if (_aaMode != AntiAliasingMode.Off)
+        // 4.5 Workbench 定数バッファ & MatCap テクスチャバインド
+        if (wbParams.Enabled)
         {
-            EnsureAaTarget(d3d, _renderWidth, _renderHeight);
+            _workbenchRenderer ??= new Workbench.WorkbenchRenderer();
+            _workbenchRenderer.Initialize(d3d);
+            _activeWorkbench = wbParams;
+            _workbenchRenderer.BeginGeometryPass(d3d, ctx, in wbParams);
         }
         else
         {
-            DisposeAaTarget();
+            _activeWorkbench = default;
+            ctx.PSSetConstantBuffer(2, null!);
+            ctx.PSSetShaderResource(11, null!);
+            ctx.PSSetSampler(5, null!);
         }
 
-        bool isStandardMode = settings.TransparencyMode == TransparencyMode.Standard;
-        ID3D11Texture2D? hdrResult;
-        if (isStandardMode)
+        ID3D11Texture2D? activeHdrTex;
+        ID3D11RenderTargetView? activeHdrRtv;
+        ID3D11ShaderResourceView? activeHdrSrv;
+        int vertStride = Marshal.SizeOf<Vertex>();
+        bool isStandardMode;
+        try
         {
-            DisposeOitTargets();
-            hdrResult = RenderStandard(d3d, ctx, mainPassItems, screenWidth, screenHeight, cameraMatrix, hasEnvMap, in environment);
-        }
-        else
-        {
-            EnsureOitTargets(d3d, _renderWidth, _renderHeight);
-            hdrResult = RenderOIT(d3d, ctx, mainPassItems, screenWidth, screenHeight, cameraMatrix, hasEnvMap, in environment);
-        }
+            // 5. メイン描画 (Linear HDR シーン + G-Buffer ターゲットへ描画: Standard or OIT)
+            if (_aaMode != AntiAliasingMode.Off)
+            {
+                EnsureAaTarget(d3d, _renderWidth, _renderHeight);
+            }
+            else
+            {
+                DisposeAaTarget();
+            }
 
-        if (hdrResult != null && _hdrSceneRtv != null)
+            isStandardMode = wbParams.Enabled
+                ? (wbParams.XRayAlpha >= 0.999f)
+                : (settings.TransparencyMode == TransparencyMode.Standard);
+            ID3D11Texture2D? hdrResult;
+            if (isStandardMode)
+            {
+                DisposeOitTargets();
+                hdrResult = RenderStandard(d3d, ctx, mainPassItems, screenWidth, screenHeight, cameraMatrix, hasEnvMap, in environment);
+            }
+            else
+            {
+                EnsureOitTargets(d3d, _renderWidth, _renderHeight);
+                hdrResult = RenderOIT(d3d, ctx, mainPassItems, screenWidth, screenHeight, cameraMatrix, hasEnvMap, in environment);
+            }
+
+            if (hdrResult != null && _hdrSceneRtv != null)
+            {
+                var camWorldPos = new Vector3(
+                    plan.Header.CameraWorldPosAndPageSize.X,
+                    plan.Header.CameraWorldPosAndPageSize.Y,
+                    plan.Header.CameraWorldPosAndPageSize.Z);
+                RenderPostSceneEffectsAndOutlines(
+                    d3d, ctx, preparedItems, camWorldPos, screenWidth, screenHeight,
+                    alreadyRenderedOpaqueInStandard: isStandardMode);
+            }
+
+            if (hdrResult == null || _hdrSceneRtv == null || _hdrSceneSrv == null)
+            {
+                UnbindLightingAndShadowResources(ctx);
+                return null;
+            }
+
+            // 6. ポストプロセス (Workbench: Cavity+Outline+SolidBg / EEVEE: GTAO+SSGI+SSR+Fog+GodRays)
+            if (wbParams.Enabled && _workbenchRenderer != null)
+            {
+                (activeHdrTex, activeHdrRtv, activeHdrSrv) = _workbenchRenderer.ApplyPostPass(
+                    d3d, ctx,
+                    hdrResult, _hdrSceneRtv, _hdrSceneSrv,
+                    _depthSrv!, _gbufNormalRoughSrv, _gbufSpecMetaSrv,
+                    _resolveInputLayout!, _resolveVertexBuffer!, vertStride,
+                    _samplerLinear!, _samplerPoint!,
+                    _blendStateFxaa!, _depthStateDisabled!, _rasterizerState!,
+                    _renderWidth, _renderHeight, screenWidth, screenHeight,
+                    in wbParams, _activePerspectiveDistance);
+            }
+            else
+            {
+                var volBindings = new VolumetricLightingBindings(
+                    _cbLighting,
+                    plan.Header.EnableShadow > 0.5f ? _shadowPool.ArraySrv : null,
+                    _lightBuffer.ShaderResourceView,
+                    _shadowBuffer.ShaderResourceView,
+                    _samplerShadowCmp);
+                (activeHdrTex, activeHdrRtv, activeHdrSrv) = _postProcess.ApplyPostOpaque(
+                    d3d, ctx,
+                    hdrResult, _hdrSceneRtv, _hdrSceneSrv,
+                    _depthSrv!, _gbufNormalRoughSrv, _gbufSpecMetaSrv,
+                    _resolveInputLayout!, _resolveVertexBuffer!, vertStride,
+                    _samplerLinear!, _samplerPoint!,
+                    _blendStateFxaa!, _depthStateDisabled!, _rasterizerState!,
+                    _renderWidth, _renderHeight, screenWidth, screenHeight,
+                    in cameraMatrix, activeLights, in atmosphere, in volBindings, _activePerspectiveDistance);
+            }
+        }
+        finally
         {
-            var camWorldPos = new Vector3(
-                plan.Header.CameraWorldPosAndPageSize.X,
-                plan.Header.CameraWorldPosAndPageSize.Y,
-                plan.Header.CameraWorldPosAndPageSize.Z);
-            RenderPostSceneEffectsAndOutlines(
-                d3d, ctx, preparedItems, camWorldPos, screenWidth, screenHeight,
-                alreadyRenderedOpaqueInStandard: isStandardMode);
+            if (wbParams.Enabled)
+            {
+                _workbenchRenderer?.EndGeometryPass(ctx);
+            }
+            _activeWorkbench = default;
         }
 
         UnbindLightingAndShadowResources(ctx);
-
-        if (hdrResult == null || _hdrSceneRtv == null || _hdrSceneSrv == null)
-        {
-            return null;
-        }
-
-        int vertStride = Marshal.SizeOf<Vertex>();
-
-        // 6. Half-Res GTAO / SSGI / SSR + Contact Shadows + Fog + GodRays
-        var (activeHdrTex, activeHdrRtv, activeHdrSrv) = _postProcess.ApplyPostOpaque(
-            d3d, ctx,
-            hdrResult, _hdrSceneRtv, _hdrSceneSrv,
-            _depthSrv!, _gbufNormalRoughSrv, _gbufSpecMetaSrv,
-            _resolveInputLayout!, _resolveVertexBuffer!, vertStride,
-            _samplerLinear!, _samplerPoint!,
-            _blendStateFxaa!, _depthStateDisabled!, _rasterizerState!,
-            _renderWidth, _renderHeight, screenWidth, screenHeight,
-            in cameraMatrix, activeLights, in atmosphere);
 
         // 7. DoF ポストプロセス (Linear HDR 空間で実行)
         if (dofParams.Enabled && _dofVs != null && _dofPs != null)
@@ -1670,7 +1898,9 @@ float4 PS_Dof(PSInput input) : SV_Target
             _resolveInputLayout!, _resolveVertexBuffer!, vertStride,
             _samplerLinear!, _samplerPoint!,
             _blendStateFxaa!, _depthStateDisabled!, _rasterizerState!,
-            _renderWidth, _renderHeight, _isHdrOutput);
+            _renderWidth, _renderHeight, _isHdrOutput,
+            disableBloom: wbParams.Enabled,
+            overrideToneMapping: wbParams.Enabled ? ToneMappingMode.None : (ToneMappingMode?)null);
 
         // 9. AA仕上げ / SSAAダウンサンプル解像度変換パス（Standard / OIT 共通）
         if (useAaPass)
@@ -1681,7 +1911,11 @@ float4 PS_Dof(PSInput input) : SV_Target
         return _renderTarget;
     }
 
-    private List<PreparedRenderItem> PrepareRenderItems(ID3D11Device d3d, ID3D11DeviceContext ctx, List<RenderItem> items)
+    private List<PreparedRenderItem> PrepareRenderItems(
+        ID3D11Device d3d,
+        ID3D11DeviceContext ctx,
+        List<RenderItem> items,
+        in SceneWindField sceneWind = default)
     {
         var prepared = new List<PreparedRenderItem>(items.Count);
 
@@ -1708,12 +1942,63 @@ float4 PS_Dof(PSInput input) : SV_Target
                 float maxScale = MathF.Max(MathF.Max(zx, zy), zScale);
                 float objRadius = MathF.Max(200f, 380f * maxScale);
 
+                D3DEffect.Effects.ParticleD3DEffect? objParticleEffect = null;
+                D3DEffect.Effects.ParticleSimulationConfig? particleModelCfg = null;
+                Matrix4x4[]? objBaseLocals = null;
+                Matrix4x4[]? objBaseNormals = null;
+                Matrix4x4 objEmitterWorld = Matrix4x4.Identity;
+                D3DEffect.Effects.ParticleInstanceBuffer? particleInstBuf = null;
+
+                if (item.D3DVideoEffect is D3DEffect.Effects.ParticleD3DVideoEffect pVe && item.OriginalItem != null)
+                {
+                    if (GetOrCreateEffect(item.OriginalItem, pVe.D3DEffectId) is D3DEffect.Effects.ParticleD3DEffect pEff)
+                    {
+                        try
+                        {
+                            pEff.Initialize(d3d, ctx);
+                            pVe.ConfigureEffect(pEff, item.ItemFrame, item.ItemLength, item.Fps);
+                            var pCfg = pEff.Config;
+                            D3DEffect.Effects.ParticleSimulationMath.ApplySceneWind(ref pCfg, in sceneWind);
+                            pEff.Config = pCfg;
+                            objParticleEffect = pEff;
+                            if (pCfg.ShapeMode == D3DEffect.Effects.ParticleShapeMode.SourceTexture)
+                            {
+                                particleModelCfg = pCfg;
+                                particleInstBuf = pEff.ModelInstanceBuffer;
+                                objBaseLocals = new Matrix4x4[modelCount];
+                                objBaseNormals = new Matrix4x4[modelCount];
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Iyahon_D3D11Renderer_CorePlugin.Log($"3Dモデルパーティクル準備エラー: {ex.Message}");
+                        }
+                    }
+                }
+
                 for (int m = 0; m < modelCount; m++)
                 {
                     var model = item.ObjModels[m];
                     var w = BuildObjModelMatrix(item, model);
                     objWorlds[m] = w;
                     objNormals[m] = MatrixTransformHelper.ComputeNormalMatrix(w);
+
+                    if (particleModelCfg is { } pCfg && objBaseLocals != null && objBaseNormals != null)
+                    {
+                        BuildObjParticleMatrices(item, model, out var bLocal, out var eWorld);
+                        objBaseLocals[m] = bLocal;
+                        objBaseNormals[m] = MatrixTransformHelper.ComputeNormalMatrix(bLocal);
+                        objEmitterWorld = eWorld;
+
+                        var lMin = Vector3.DistanceSquared(model.BoundsMax, model.BoundsMin) > 1e-6f ? model.BoundsMin : new Vector3(-0.5f);
+                        var lMax = Vector3.DistanceSquared(model.BoundsMax, model.BoundsMin) > 1e-6f ? model.BoundsMax : new Vector3(0.5f);
+                        D3DEffect.Effects.ParticleSimulationMath.ComputeObjParticleWorldBounds(
+                            in pCfg, in lMin, in lMax, in bLocal, in eWorld, out var pWMin, out var pWMax);
+                        unionMin = Vector3.Min(unionMin, pWMin);
+                        unionMax = Vector3.Max(unionMax, pWMax);
+                        if (!pCfg.ShowOriginal)
+                            continue;
+                    }
 
                     if (Vector3.DistanceSquared(model.BoundsMax, model.BoundsMin) > 1e-6f)
                     {
@@ -1739,6 +2024,22 @@ float4 PS_Dof(PSInput input) : SV_Target
                     }
                 }
 
+                if (objParticleEffect != null && particleModelCfg == null)
+                {
+                    objParticleEffect.ComputeLocalBounds(100f, 100f, out var lpMin, out var lpMax);
+                    var procWorld = Matrix4x4.CreateScale(100f, 100f, 1f) * BuildObjParticleEmitterFallback(item);
+                    for (int c = 0; c < 8; c++)
+                    {
+                        var corner = new Vector3(
+                            (c & 1) == 0 ? lpMin.X : lpMax.X,
+                            (c & 2) == 0 ? lpMin.Y : lpMax.Y,
+                            (c & 4) == 0 ? lpMin.Z : lpMax.Z);
+                        var wc = Vector3.Transform(corner, procWorld);
+                        unionMin = Vector3.Min(unionMin, wc);
+                        unionMax = Vector3.Max(unionMax, wc);
+                    }
+                }
+
                 var bounds = new WorldBounds
                 {
                     Min = unionMin,
@@ -1754,9 +2055,15 @@ float4 PS_Dof(PSInput input) : SV_Target
                     ViewProjMatrix = viewProj,
                     ObjWorldMatrices = objWorlds,
                     ObjNormalMatrices = objNormals,
+                    ConfiguredEffect = particleModelCfg == null ? objParticleEffect : null,
                     Bounds = bounds,
                     OriginalIndex = i,
                     IsOitCapable = true,
+                    ParticleModelConfig = particleModelCfg,
+                    ObjBaseLocalMatrices = objBaseLocals,
+                    ObjBaseNormalMatrices = objBaseNormals,
+                    ObjEmitterWorldMatrix = objEmitterWorld,
+                    ParticleInstBuf = particleInstBuf,
                 });
                 continue;
             }
@@ -1776,6 +2083,16 @@ float4 PS_Dof(PSInput input) : SV_Target
                     {
                         effect.Initialize(d3d, ctx);
                         item.D3DVideoEffect.ConfigureEffect(effect, item.ItemFrame, item.ItemLength, item.Fps);
+                        if (effect is D3DEffect.Effects.ParticleD3DEffect pEff2D)
+                        {
+                            var pCfg2D = pEff2D.Config;
+                            D3DEffect.Effects.ParticleSimulationMath.ApplySceneWind(ref pCfg2D, in sceneWind);
+                            pEff2D.Config = pCfg2D;
+                        }
+                        if (effect is ILatticeDeformableD3DEffect latticeDeformable)
+                            latticeDeformable.Lattice = item.Lattice;
+                        if (effect is IModifierDeformableD3DEffect modDeformable)
+                            modDeformable.ModifierStackJson = item.AnimatedModifierStackData;
                         configuredEffect = effect;
                         isOitCapable = effect is IOitCapableD3DEffect;
                     }
@@ -1806,6 +2123,75 @@ float4 PS_Dof(PSInput input) : SV_Target
 
     private static WorldBounds ComputeEffectOrQuadBounds(RenderItem item, in Matrix4x4 world, ID3DEffect? effect)
     {
+        if (effect is ParticleD3DEffect particleEffect)
+        {
+            particleEffect.ComputeLocalBounds(item.PixelWidth, item.PixelHeight, out var pMin, out var pMax);
+            Vector3 bMin = new Vector3(float.MaxValue);
+            Vector3 bMax = new Vector3(float.MinValue);
+            for (int c = 0; c < 8; c++)
+            {
+                var corner = new Vector3(
+                    (c & 1) == 0 ? pMin.X : pMax.X,
+                    (c & 2) == 0 ? pMin.Y : pMax.Y,
+                    (c & 4) == 0 ? pMin.Z : pMax.Z);
+                Vector3 wPos = Vector3.Transform(corner, world);
+                bMin = Vector3.Min(bMin, wPos);
+                bMax = Vector3.Max(bMax, wPos);
+            }
+            return new WorldBounds
+            {
+                Min = bMin,
+                Max = bMax,
+                Sphere = new BoundingSphere3D((bMin + bMax) * 0.5f, Vector3.Distance(bMin, bMax) * 0.5f),
+            };
+        }
+
+        if (effect is MeshDeformD3DEffect meshDeform)
+        {
+            meshDeform.ComputeDeformedLocalBounds(item.PixelWidth, item.PixelHeight, out var mdMin, out var mdMax);
+            Vector3 bMin = new Vector3(float.MaxValue);
+            Vector3 bMax = new Vector3(float.MinValue);
+            for (int c = 0; c < 8; c++)
+            {
+                var corner = new Vector3(
+                    (c & 1) == 0 ? mdMin.X : mdMax.X,
+                    (c & 2) == 0 ? mdMin.Y : mdMax.Y,
+                    (c & 4) == 0 ? mdMin.Z : mdMax.Z);
+                Vector3 wPos = Vector3.Transform(corner, world);
+                bMin = Vector3.Min(bMin, wPos);
+                bMax = Vector3.Max(bMax, wPos);
+            }
+            return new WorldBounds
+            {
+                Min = bMin,
+                Max = bMax,
+                Sphere = new BoundingSphere3D((bMin + bMax) * 0.5f, Vector3.Distance(bMin, bMax) * 0.5f),
+            };
+        }
+
+        if (effect is D3DEffect.MeshDeform.IEffectLocalBoundsProvider boundsProvider &&
+            boundsProvider.TryGetDeformedLocalBounds(out var provMin, out var provMax))
+        {
+            Vector3 bMin = new Vector3(float.MaxValue);
+            Vector3 bMax = new Vector3(float.MinValue);
+            for (int c = 0; c < 8; c++)
+            {
+                var corner = new Vector3(
+                    (c & 1) == 0 ? provMin.X : provMax.X,
+                    (c & 2) == 0 ? provMin.Y : provMax.Y,
+                    (c & 4) == 0 ? provMin.Z : provMax.Z);
+                Vector3 wPos = Vector3.Transform(corner, world);
+                bMin = Vector3.Min(bMin, wPos);
+                bMax = Vector3.Max(bMax, wPos);
+            }
+            return new WorldBounds
+            {
+                Min = bMin,
+                Max = bMax,
+                Sphere = new BoundingSphere3D((bMin + bMax) * 0.5f, Vector3.Distance(bMin, bMax) * 0.5f),
+            };
+        }
+
         float halfZ = 1f;
         float halfXY = 0.5f;
 
@@ -1828,15 +2214,52 @@ float4 PS_Dof(PSInput input) : SV_Target
             halfZ = MathF.Max(item.PixelWidth, item.PixelHeight);
         }
 
+        if (effect is IModifierDeformableD3DEffect { ModifierStackJson: { Length: > 0 } })
+        {
+            halfXY = MathF.Max(halfXY, 1.5f);
+            halfZ = MathF.Max(halfZ * 2f, MathF.Max(item.PixelWidth, item.PixelHeight));
+        }
+
+        Vector3 lMin = new(-halfXY, -halfXY, -halfZ);
+        Vector3 lMax = new(halfXY, halfXY, halfZ);
+        if (effect is ILatticeDeformableD3DEffect { Lattice: { } lat } &&
+            D3DEffect.MeshDeform.Lattice3DSolver.HasAnyNonZeroOffset(in lat))
+        {
+            float scaleZ = effect switch
+            {
+                CubeD3DEffect c => MathF.Abs(c.DepthScale),
+                SphereD3DEffect s => MathF.Min(MathF.Max(1f, item.PixelWidth), MathF.Max(1f, item.PixelHeight)) * MathF.Abs(s.DepthScale),
+                ExtrusionD3DEffect ex => MathF.Abs(ex.Thickness),
+                _ => MathF.Max(1f, halfZ * 2f),
+            };
+            const int S = 4;
+            for (int iz = 0; iz <= S; iz++)
+            {
+                float w = (float)iz / S;
+                for (int iy = 0; iy <= S; iy++)
+                {
+                    float v = (float)iy / S;
+                    for (int ix = 0; ix <= S; ix++)
+                    {
+                        float u = (float)ix / S;
+                        Vector3 d = D3DEffect.MeshDeform.Lattice3DSolver.EvaluateDisplacementFraction(in lat, u, v, w);
+                        var p = new Vector3((u - 0.5f) + d.X, (v - 0.5f) + d.Y, ((w - 0.5f) + d.Z) * scaleZ);
+                        lMin = Vector3.Min(lMin, p);
+                        lMax = Vector3.Max(lMax, p);
+                    }
+                }
+            }
+        }
+
         Vector3 min = new Vector3(float.MaxValue);
         Vector3 max = new Vector3(float.MinValue);
 
         Span<Vector3> localCorners = stackalloc Vector3[8]
         {
-            new(-halfXY, -halfXY, -halfZ), new( halfXY, -halfXY, -halfZ),
-            new(-halfXY,  halfXY, -halfZ), new( halfXY,  halfXY, -halfZ),
-            new(-halfXY, -halfXY,  halfZ), new( halfXY, -halfXY,  halfZ),
-            new(-halfXY,  halfXY,  halfZ), new( halfXY,  halfXY,  halfZ),
+            new(lMin.X, lMin.Y, lMin.Z), new(lMax.X, lMin.Y, lMin.Z),
+            new(lMin.X, lMax.Y, lMin.Z), new(lMax.X, lMax.Y, lMin.Z),
+            new(lMin.X, lMin.Y, lMax.Z), new(lMax.X, lMin.Y, lMax.Z),
+            new(lMin.X, lMax.Y, lMax.Z), new(lMax.X, lMax.Y, lMax.Z),
         };
 
         for (int k = 0; k < 8; k++)
@@ -1932,13 +2355,84 @@ float4 PS_Dof(PSInput input) : SV_Target
                     _objModelRenderer.Initialize(d3d, ctx);
 
                     var mat = item.Material;
-                    for (int m = 0; m < item.ObjModels.Count; m++)
+                    if (prep.ParticleModelConfig is { } pCfg && prep.ParticleInstBuf != null && prep.ObjBaseLocalMatrices != null)
                     {
-                        _objModelRenderer.RenderModel(
-                            d3d, ctx, item.ObjModels[m],
-                            prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], job.LightViewProj,
-                            0f, 0f, item.Opacity, 0.5f, ObjRenderMode.Shadow,
-                            in mat, null, null);
+                        if (pCfg.ShowOriginal)
+                        {
+                            for (int m = 0; m < item.ObjModels.Count; m++)
+                            {
+                                _objModelRenderer.RenderModel(
+                                    d3d, ctx, item.ObjModels[m],
+                                    prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], job.LightViewProj,
+                                    0f, 0f, item.Opacity, 0.5f, ObjRenderMode.Shadow,
+                                    in mat, null, null);
+                            }
+                        }
+
+                        if (pCfg.CastShadow && pCfg.ParticleCount > 0)
+                        {
+                            ExtractCameraBasisAndPos(item.DrawDescription.Camera, out var camRight, out var camDown, out var camPos);
+                            var eWorld = prep.ObjEmitterWorldMatrix;
+                            for (int m = 0; m < item.ObjModels.Count; m++)
+                            {
+                                var bLocal = prep.ObjBaseLocalMatrices[m];
+                                var bNorm = prep.ObjBaseNormalMatrices![m];
+                                var instSrv = prep.ParticleInstBuf.EnsureAndBuild(
+                                    d3d, ctx, m, _renderFrameSeq, in pCfg, in bLocal, in bNorm, in eWorld,
+                                    in camRight, in camDown, in camPos);
+                                if (instSrv != null)
+                                {
+                                    _objModelRenderer.RenderModel(
+                                        d3d, ctx, item.ObjModels[m],
+                                        prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], job.LightViewProj,
+                                        0f, 0f, item.Opacity, 0.5f, ObjRenderMode.Shadow,
+                                        in mat, null, null,
+                                        instanceSrv: instSrv,
+                                        instanceCount: Math.Clamp(pCfg.ParticleCount, 1, 50000),
+                                        forceAlphaCapable: true);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        bool showOrig = prep.ConfiguredEffect is not D3DEffect.Effects.ParticleD3DEffect procP || procP.Config.ShowOriginal;
+                        if (showOrig)
+                        {
+                            for (int m = 0; m < item.ObjModels.Count; m++)
+                            {
+                                _objModelRenderer.RenderModel(
+                                    d3d, ctx, item.ObjModels[m],
+                                    prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], job.LightViewProj,
+                                    0f, 0f, item.Opacity, 0.5f, ObjRenderMode.Shadow,
+                                    in mat, null, null);
+                            }
+                        }
+                        if (prep.ConfiguredEffect is D3DEffect.Effects.ParticleD3DEffect procEff && procEff.Config.CastShadow && _whiteSrv != null)
+                        {
+                            var rCtx = new D3DRenderContext
+                            {
+                                WorldMatrix = Matrix4x4.CreateScale(100f, 100f, 1f) * BuildObjParticleEmitterFallback(item),
+                                NormalMatrix = Matrix4x4.Identity,
+                                ViewProjectionMatrix = job.LightViewProj,
+                                CameraWorldPosition = job.ShadowCameraPos,
+                                TextureWidth = 100,
+                                TextureHeight = 100,
+                                HalfScreenWidth = 0f,
+                                HalfScreenHeight = 0f,
+                                Opacity = item.Opacity,
+                                AlphaThreshold = 0.5f,
+                                CameraMatrix = item.DrawDescription.Camera,
+                                IsShadowPass = true,
+                                IsDepthOnlyPass = true,
+                                Material = item.Material,
+                                CenterPoint3D = item.CenterPoint3D,
+                                FrameSequenceId = _renderFrameSeq,
+                            };
+                            procEff.Render(ctx, d3d, _whiteSrv, rCtx);
+                            ctx.RSSetState(jobRs);
+                            ctx.RSSetScissorRect(job.Tile.PixelX, job.Tile.PixelY, job.Tile.TileRes, job.Tile.TileRes);
+                        }
                     }
                     standardPipelineBound = false;
                 }
@@ -1967,6 +2461,9 @@ float4 PS_Dof(PSInput input) : SV_Target
                         IsShadowPass = true,
                         IsDepthOnlyPass = true,
                         Material = item.Material,
+                        BoundsCenter = new Vector2(item.BoundsCenterX, item.BoundsCenterY),
+                        CenterPoint3D = item.CenterPoint3D,
+                        FrameSequenceId = _renderFrameSeq,
                     };
 
                     prep.ConfiguredEffect.Render(ctx, d3d, item.Srv, renderContext);
@@ -2010,6 +2507,44 @@ float4 PS_Dof(PSInput input) : SV_Target
                 ctx.Draw(4, 0);
             }
         }
+    }
+
+    private LightingFramePlan PrepareLightingPlanEnvironment(
+        ID3D11Device d3d,
+        ID3D11DeviceContext ctx,
+        LightingFramePlan plan,
+        in EnvironmentParameters environment,
+        out ID3D11ShaderResourceView? envSrv,
+        out ID3D11SamplerState? envSampler)
+    {
+        var settings = D3D11RendererSettings.Default;
+        var header = plan.Header;
+
+        string? envPath = environment.OverrideEnvironmentMap ? environment.EnvironmentMapPath : settings.EnvironmentMapPath;
+        float envRotDeg = environment.OverrideEnvironmentMap ? environment.RotationDeg : (float)settings.EnvironmentRotation;
+        float envExposure = environment.OverrideEnvironmentMap ? environment.Exposure : (float)settings.EnvironmentExposure;
+        float envRefl = environment.OverrideEnvironmentMap
+            ? (environment.ReflectionIntensity ?? 1.0f)
+            : (float)settings.EnvironmentReflectionIntensity;
+
+        bool hasEnvMap = EnvironmentMapManager.TryGetEnvMap(
+            d3d, ctx, envPath, out envSrv, out float envMaxMip);
+        envSampler = EnvironmentMapManager.GetOrCreateEnvSampler(d3d);
+
+        header.CamBasisX.W = hasEnvMap ? 1f : 0f;
+        header.CamBasisY.W = envRotDeg * (MathF.PI / 180f);
+        header.CamBasisZ.W = hasEnvMap ? envMaxMip : 0f;
+        header.EnvParams = new Vector4(envExposure, MathF.Max(envRefl, 0f), 1f, 0f);
+
+        return new LightingFramePlan
+        {
+            Header = header,
+            Lights = plan.Lights,
+            ShadowEntries = plan.ShadowEntries,
+            ShadowJobs = plan.ShadowJobs,
+            RequiredPages = plan.RequiredPages,
+            PageSize = plan.PageSize,
+        };
     }
 
     private bool UpdateAndBindLighting(ID3D11Device d3d, ID3D11DeviceContext ctx, LightingFramePlan plan, in EnvironmentParameters environment)
@@ -2096,7 +2631,9 @@ float4 PS_Dof(PSInput input) : SV_Target
     {
         if (_skyboxVs == null || _skyboxPs == null || _cbSkybox == null) return;
         var settings = D3D11RendererSettings.Default;
-        bool showSkybox = environment.OverrideEnvironmentMap ? environment.ShowSkybox : settings.ShowSkybox;
+        bool showSkybox = _activeWorkbench.Enabled
+            ? (_activeWorkbench.BackgroundMode == Workbench.WorkbenchBackgroundMode.Skybox)
+            : (environment.OverrideEnvironmentMap ? environment.ShowSkybox : settings.ShowSkybox);
         if (!showSkybox) return;
 
         float skyboxBlur = environment.OverrideEnvironmentMap ? environment.SkyboxBlur : (float)settings.SkyboxBlur;
@@ -2105,11 +2642,12 @@ float4 PS_Dof(PSInput input) : SV_Target
         if (!Matrix4x4.Invert(cameraMatrix, out var invCam))
             invCam = Matrix4x4.Identity;
 
+        float invFovScale = 1000f / ResolvePerspectiveDistance(_activePerspectiveDistance);
         var cb = new CbSkybox
         {
             InvCameraMatrix = invCam,
-            HalfWidth = screenWidth * 0.5f,
-            HalfHeight = screenHeight * 0.5f,
+            HalfWidth = screenWidth * 0.5f * invFovScale,
+            HalfHeight = screenHeight * 0.5f * invFovScale,
             SkyboxBlur = skyboxBlur,
             HasEnvMap = hasEnvMap ? 1f : 0f,
             EnvExposure = envExposure,
@@ -2192,9 +2730,11 @@ float4 PS_Dof(PSInput input) : SV_Target
             ctx.OMSetRenderTargets(_hdrSceneRtv!, _dsv);
             RenderOpaqueNoise3DAndHulls(d3d, ctx, items, ComputeCameraWorldPos(in cameraMatrix), halfW, halfH, includeOpaqueNoise3D: true, includeNormalHulls: true, includeOutlineOnlyHulls: false);
             ctx.OMSetRenderTargets(_hdrSceneRtv!, _dsv);
-            bool showSkybox = environment.OverrideEnvironmentMap
-                ? environment.ShowSkybox
-                : D3D11RendererSettings.Default.ShowSkybox;
+            bool showSkybox = _activeWorkbench.Enabled
+                ? (_activeWorkbench.BackgroundMode == Workbench.WorkbenchBackgroundMode.Skybox)
+                : (environment.OverrideEnvironmentMap
+                    ? environment.ShowSkybox
+                    : D3D11RendererSettings.Default.ShowSkybox);
             RenderTransmissiveModelsPass(d3d, ctx, items, halfW, halfH, showSkybox);
             RenderSkyboxPass(ctx, in cameraMatrix, screenWidth, screenHeight, hasEnvMap, in environment);
 
@@ -2262,6 +2802,8 @@ float4 PS_Dof(PSInput input) : SV_Target
                     isOitPass: false, isSemiTransPass: true, isDepthOnlyPass: false);
             }
 
+            RenderPostEffectsPass(d3d, ctx, items, halfW, halfH, isOitMode: false);
+
             ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!, null);
             return _hdrSceneTex;
         }
@@ -2322,9 +2864,11 @@ float4 PS_Dof(PSInput input) : SV_Target
             }
 
             ctx.OMSetRenderTargets(_hdrSceneRtv, _dsv);
-            bool showSkybox = environment.OverrideEnvironmentMap
-                ? environment.ShowSkybox
-                : D3D11RendererSettings.Default.ShowSkybox;
+            bool showSkybox = _activeWorkbench.Enabled
+                ? (_activeWorkbench.BackgroundMode == Workbench.WorkbenchBackgroundMode.Skybox)
+                : (environment.OverrideEnvironmentMap
+                    ? environment.ShowSkybox
+                    : D3D11RendererSettings.Default.ShowSkybox);
             RenderTransmissiveModelsPass(d3d, ctx, items, halfW, halfH, showSkybox);
             RenderSkyboxPass(ctx, in cameraMatrix, screenWidth, screenHeight, hasEnvMap, in environment);
 
@@ -2356,6 +2900,9 @@ float4 PS_Dof(PSInput input) : SV_Target
 
             ctx.PSSetShaderResource(0, (ID3D11ShaderResourceView)null!);
             ctx.PSSetShaderResource(1, (ID3D11ShaderResourceView)null!);
+
+            RenderPostEffectsPass(d3d, ctx, items, halfW, halfH, isOitMode: true);
+
             ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!, null);
             return _hdrSceneTex;
         }
@@ -2495,6 +3042,41 @@ float4 PS_Dof(PSInput input) : SV_Target
             if (item.ObjModels == null || item.Opacity <= 0.001f) continue;
 
             var mat = item.Material;
+            if (prep.ParticleModelConfig is { } pCfg && prep.ParticleInstBuf != null && prep.ObjBaseLocalMatrices != null)
+            {
+                ExtractCameraBasisAndPos(item.DrawDescription.Camera, out var camRight, out var camDown, out var camPos);
+                var eWorld = prep.ObjEmitterWorldMatrix;
+                for (int m = 0; m < item.ObjModels.Count; m++)
+                {
+                    if (!ObjModelRenderer.HasTransmissiveParts(item.ObjModels[m], in mat)) continue;
+                    if (pCfg.ShowOriginal)
+                    {
+                        _objModelRenderer.RenderModel(
+                            d3d, ctx, item.ObjModels[m],
+                            prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                            halfW, halfH, item.Opacity, 0.004f, ObjRenderMode.TransmissiveDepthOnly,
+                            in mat, null, null);
+                    }
+                    var bLocal = prep.ObjBaseLocalMatrices[m];
+                    var bNorm = prep.ObjBaseNormalMatrices![m];
+                    var instSrv = prep.ParticleInstBuf.EnsureAndBuild(
+                        d3d, ctx, m, _renderFrameSeq, in pCfg, in bLocal, in bNorm, in eWorld,
+                        in camRight, in camDown, in camPos);
+                    if (instSrv != null && pCfg.ParticleCount > 0)
+                    {
+                        _objModelRenderer.RenderModel(
+                            d3d, ctx, item.ObjModels[m],
+                            prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                            halfW, halfH, item.Opacity, 0.004f, ObjRenderMode.TransmissiveDepthOnly,
+                            in mat, null, null,
+                            instanceSrv: instSrv,
+                            instanceCount: Math.Clamp(pCfg.ParticleCount, 1, 50000),
+                            forceAlphaCapable: true);
+                    }
+                }
+                continue;
+            }
+
             for (int m = 0; m < item.ObjModels.Count; m++)
             {
                 if (!ObjModelRenderer.HasTransmissiveParts(item.ObjModels[m], in mat)) continue;
@@ -2524,6 +3106,47 @@ float4 PS_Dof(PSInput input) : SV_Target
                 ? MaterialTextureCache.GetOrLoadSrv(d3d, ctx, mat.RoughnessMapPath)
                 : null;
 
+            if (prep.ParticleModelConfig is { } pCfg && prep.ParticleInstBuf != null && prep.ObjBaseLocalMatrices != null)
+            {
+                ExtractCameraBasisAndPos(item.DrawDescription.Camera, out var camRight, out var camDown, out var camPos);
+                var eWorld = prep.ObjEmitterWorldMatrix;
+                for (int m = 0; m < item.ObjModels.Count; m++)
+                {
+                    if (!ObjModelRenderer.HasTransmissiveParts(item.ObjModels[m], in mat)) continue;
+                    if (pCfg.ShowOriginal)
+                    {
+                        _objModelRenderer.RenderModel(
+                            d3d, ctx, item.ObjModels[m],
+                            prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                            halfW, halfH, item.Opacity, 0.004f, ObjRenderMode.Transmissive,
+                            in mat, matNormalSrv, matRoughSrv,
+                            _refractBgSrv, _renderWidth, _renderHeight, _refractBgMaxMip,
+                            refractFullEnv: showSkybox,
+                            disableLighting: item.DisableLighting);
+                    }
+                    var bLocal = prep.ObjBaseLocalMatrices[m];
+                    var bNorm = prep.ObjBaseNormalMatrices![m];
+                    var instSrv = prep.ParticleInstBuf.EnsureAndBuild(
+                        d3d, ctx, m, _renderFrameSeq, in pCfg, in bLocal, in bNorm, in eWorld,
+                        in camRight, in camDown, in camPos);
+                    if (instSrv != null && pCfg.ParticleCount > 0)
+                    {
+                        _objModelRenderer.RenderModel(
+                            d3d, ctx, item.ObjModels[m],
+                            prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                            halfW, halfH, item.Opacity, 0.004f, ObjRenderMode.Transmissive,
+                            in mat, matNormalSrv, matRoughSrv,
+                            _refractBgSrv, _renderWidth, _renderHeight, _refractBgMaxMip,
+                            refractFullEnv: showSkybox,
+                            instanceSrv: instSrv,
+                            instanceCount: Math.Clamp(pCfg.ParticleCount, 1, 50000),
+                            forceAlphaCapable: true,
+                            disableLighting: item.DisableLighting);
+                    }
+                }
+                continue;
+            }
+
             for (int m = 0; m < item.ObjModels.Count; m++)
             {
                 if (!ObjModelRenderer.HasTransmissiveParts(item.ObjModels[m], in mat)) continue;
@@ -2533,7 +3156,8 @@ float4 PS_Dof(PSInput input) : SV_Target
                     halfW, halfH, item.Opacity, 0.004f, ObjRenderMode.Transmissive,
                     in mat, matNormalSrv, matRoughSrv,
                     _refractBgSrv, _renderWidth, _renderHeight, _refractBgMaxMip,
-                    refractFullEnv: showSkybox);
+                    refractFullEnv: showSkybox,
+                    disableLighting: item.DisableLighting);
             }
         }
 
@@ -2582,6 +3206,41 @@ float4 PS_Dof(PSInput input) : SV_Target
             if (item.ObjModels == null || item.Opacity <= 0.001f) continue;
 
             var mat = item.Material;
+            if (prep.ParticleModelConfig is { } pCfg && prep.ParticleInstBuf != null && prep.ObjBaseLocalMatrices != null)
+            {
+                ExtractCameraBasisAndPos(item.DrawDescription.Camera, out var camRight, out var camDown, out var camPos);
+                var eWorld = prep.ObjEmitterWorldMatrix;
+                for (int m = 0; m < item.ObjModels.Count; m++)
+                {
+                    if (!ObjModelRenderer.HasTransmissiveParts(item.ObjModels[m], in mat)) continue;
+                    if (pCfg.ShowOriginal)
+                    {
+                        _objModelRenderer.RenderModel(
+                            d3d, ctx, item.ObjModels[m],
+                            prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                            halfW, halfH, item.Opacity, 0.004f, ObjRenderMode.TransmissiveDepthOnly,
+                            in mat, null, null);
+                    }
+                    var bLocal = prep.ObjBaseLocalMatrices[m];
+                    var bNorm = prep.ObjBaseNormalMatrices![m];
+                    var instSrv = prep.ParticleInstBuf.EnsureAndBuild(
+                        d3d, ctx, m, _renderFrameSeq, in pCfg, in bLocal, in bNorm, in eWorld,
+                        in camRight, in camDown, in camPos);
+                    if (instSrv != null && pCfg.ParticleCount > 0)
+                    {
+                        _objModelRenderer.RenderModel(
+                            d3d, ctx, item.ObjModels[m],
+                            prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                            halfW, halfH, item.Opacity, 0.004f, ObjRenderMode.TransmissiveDepthOnly,
+                            in mat, null, null,
+                            instanceSrv: instSrv,
+                            instanceCount: Math.Clamp(pCfg.ParticleCount, 1, 50000),
+                            forceAlphaCapable: true);
+                    }
+                }
+                continue;
+            }
+
             for (int m = 0; m < item.ObjModels.Count; m++)
             {
                 if (!ObjModelRenderer.HasTransmissiveParts(item.ObjModels[m], in mat)) continue;
@@ -2590,6 +3249,104 @@ float4 PS_Dof(PSInput input) : SV_Target
                     prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
                     halfW, halfH, item.Opacity, 0.004f, ObjRenderMode.TransmissiveDepthOnly,
                     in mat, null, null);
+            }
+        }
+
+        RestoreStandardPipelineState(ctx, _psOpaque!, _samplerLinear!);
+    }
+
+    private void RenderPostEffectsPass(
+        ID3D11Device d3d,
+        ID3D11DeviceContext ctx,
+        List<PreparedRenderItem> items,
+        float halfW,
+        float halfH,
+        bool isOitMode)
+    {
+        if (_hdrSceneRtv == null || _dsv == null || _blendStateAdditive == null || _blendStateOpaque == null)
+            return;
+
+        bool anyPost = false;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i].ConfiguredEffect is IPostPassD3DEffect { UsesPostTransparentPass: true } postEff &&
+                (items[i].Item.Srv != null || _whiteSrv != null) &&
+                (!isOitMode || postEff.IsPostPassAdditive))
+            {
+                anyPost = true;
+                break;
+            }
+        }
+        if (!anyPost) return;
+
+        ctx.OMSetRenderTargets(_hdrSceneRtv, _dsv);
+        ctx.OMSetDepthStencilState(_depthStateOIT, 0);
+        ctx.RSSetState(_rasterizerState);
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var prep = items[i];
+            var item = prep.Item;
+            var effSrv = item.Srv ?? _whiteSrv;
+            if (effSrv == null || prep.ConfiguredEffect is not IPostPassD3DEffect postEff || !postEff.UsesPostTransparentPass)
+                continue;
+            if (isOitMode && !postEff.IsPostPassAdditive)
+                continue;
+
+            float opacityMul = 1f;
+            if (_activeWorkbench.Enabled && _workbenchRenderer != null)
+            {
+                int objectId = prep.OriginalIndex + 1;
+                int colorSeed = unchecked(item.Layer * 73856093 ^ objectId * 19349663);
+                _workbenchRenderer.UpdatePerObject(ctx, in _activeWorkbench, objectId, colorSeed, is2DQuad: false);
+                if (_activeWorkbench.XRayAlpha < 0.999f)
+                    opacityMul = _activeWorkbench.XRayAlpha;
+            }
+
+            ctx.OMSetBlendState(postEff.IsPostPassAdditive ? _blendStateAdditive : _blendStateOpaque, null, unchecked((int)0xFFFFFFFF));
+
+            var mat = item.Material;
+            ID3D11ShaderResourceView? matNormalSrv = (mat.Enabled && !string.IsNullOrEmpty(mat.NormalMapPath))
+                ? MaterialTextureCache.GetOrLoadSrv(d3d, ctx, mat.NormalMapPath)
+                : null;
+            ID3D11ShaderResourceView? matRoughSrv = (mat.Enabled && !string.IsNullOrEmpty(mat.RoughnessMapPath))
+                ? MaterialTextureCache.GetOrLoadSrv(d3d, ctx, mat.RoughnessMapPath)
+                : null;
+
+            bool isObjProc = item.ObjModels != null;
+            try
+            {
+                var renderContext = new D3DRenderContext
+                {
+                    WorldMatrix = isObjProc
+                        ? (Matrix4x4.CreateScale(100f, 100f, 1f) * BuildObjParticleEmitterFallback(item))
+                        : prep.WorldMatrix,
+                    NormalMatrix = isObjProc ? Matrix4x4.Identity : prep.NormalMatrix,
+                    ViewProjectionMatrix = prep.ViewProjMatrix,
+                    TextureWidth = isObjProc ? 100 : (int)item.PixelWidth,
+                    TextureHeight = isObjProc ? 100 : (int)item.PixelHeight,
+                    HalfScreenWidth = halfW,
+                    HalfScreenHeight = halfH,
+                    Opacity = item.Opacity * opacityMul,
+                    AlphaThreshold = 0.004f,
+                    CameraMatrix = item.DrawDescription.Camera,
+                    IsOitPass = false,
+                    IsSemiTransPass = true,
+                    IsDepthOnlyPass = false,
+                    DisableLighting = item.DisableLighting,
+                    SceneWind = _activeSceneWind,
+                    Material = mat,
+                    NormalMapSrv = matNormalSrv,
+                    RoughnessMapSrv = matRoughSrv,
+                    BoundsCenter = new Vector2(item.BoundsCenterX, item.BoundsCenterY),
+                    CenterPoint3D = item.CenterPoint3D,
+                    FrameSequenceId = _renderFrameSeq,
+                };
+                postEff.RenderPostPass(ctx, d3d, effSrv, renderContext);
+            }
+            catch (Exception ex)
+            {
+                Iyahon_D3D11Renderer_CorePlugin.Log($"D3Dポストアフェクト描画エラー: {ex.Message}");
             }
         }
 
@@ -2611,6 +3368,15 @@ float4 PS_Dof(PSInput input) : SV_Target
         float opacityMultiplier = 1f)
     {
         var item = prep.Item;
+        if (_activeWorkbench.Enabled && _workbenchRenderer != null)
+        {
+            int objectId = prep.OriginalIndex + 1;
+            int colorSeed = unchecked(item.Layer * 73856093 ^ objectId * 19349663);
+            bool is2DQuad = item.ObjModels == null && prep.ConfiguredEffect == null;
+            _workbenchRenderer.UpdatePerObject(ctx, in _activeWorkbench, objectId, colorSeed, is2DQuad);
+            if (_activeWorkbench.XRayAlpha < 0.999f)
+                opacityMultiplier *= _activeWorkbench.XRayAlpha;
+        }
         var mat = item.Material;
         ID3D11ShaderResourceView? matNormalSrv = (mat.Enabled && !string.IsNullOrEmpty(mat.NormalMapPath))
             ? MaterialTextureCache.GetOrLoadSrv(d3d, ctx, mat.NormalMapPath)
@@ -2632,13 +3398,90 @@ float4 PS_Dof(PSInput input) : SV_Target
                         ? (isDepthOnlyPass ? ObjRenderMode.SemiTransDepthOnly : ObjRenderMode.SemiTransColor)
                         : ObjRenderMode.Opaque);
 
-                for (int m = 0; m < item.ObjModels.Count; m++)
+                if (prep.ParticleModelConfig is { } pCfg && prep.ParticleInstBuf != null && prep.ObjBaseLocalMatrices != null)
                 {
-                    _objModelRenderer.RenderModel(
-                        d3d, ctx, item.ObjModels[m],
-                        prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
-                        halfW, halfH, item.Opacity * opacityMultiplier, alphaThreshold, objMode,
-                        in mat, matNormalSrv, matRoughSrv);
+                    if (pCfg.ShowOriginal)
+                    {
+                        for (int m = 0; m < item.ObjModels.Count; m++)
+                        {
+                            _objModelRenderer.RenderModel(
+                                d3d, ctx, item.ObjModels[m],
+                                prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                                halfW, halfH, item.Opacity * opacityMultiplier, alphaThreshold, objMode,
+                                in mat, matNormalSrv, matRoughSrv,
+                                disableLighting: item.DisableLighting);
+                        }
+                    }
+
+                    if (pCfg.ParticleCount > 0)
+                    {
+                        ExtractCameraBasisAndPos(item.DrawDescription.Camera, out var camRight, out var camDown, out var camPos);
+                        var eWorld = prep.ObjEmitterWorldMatrix;
+                        for (int m = 0; m < item.ObjModels.Count; m++)
+                        {
+                            var bLocal = prep.ObjBaseLocalMatrices[m];
+                            var bNorm = prep.ObjBaseNormalMatrices![m];
+                            var instSrv = prep.ParticleInstBuf.EnsureAndBuild(
+                                d3d, ctx, m, _renderFrameSeq, in pCfg, in bLocal, in bNorm, in eWorld,
+                                in camRight, in camDown, in camPos);
+                            if (instSrv != null)
+                            {
+                                _objModelRenderer.RenderModel(
+                                    d3d, ctx, item.ObjModels[m],
+                                    prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                                    halfW, halfH, item.Opacity * opacityMultiplier, alphaThreshold, objMode,
+                                    in mat, matNormalSrv, matRoughSrv,
+                                    instanceSrv: instSrv,
+                                    instanceCount: Math.Clamp(pCfg.ParticleCount, 1, 50000),
+                                    forceAlphaCapable: true,
+                                    disableLighting: item.DisableLighting);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    bool showOrig = prep.ConfiguredEffect is not D3DEffect.Effects.ParticleD3DEffect procP || procP.Config.ShowOriginal;
+                    if (showOrig)
+                    {
+                        for (int m = 0; m < item.ObjModels.Count; m++)
+                        {
+                            _objModelRenderer.RenderModel(
+                                d3d, ctx, item.ObjModels[m],
+                                prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
+                                halfW, halfH, item.Opacity * opacityMultiplier, alphaThreshold, objMode,
+                                in mat, matNormalSrv, matRoughSrv,
+                                disableLighting: item.DisableLighting);
+                        }
+                    }
+                    if (prep.ConfiguredEffect is D3DEffect.Effects.ParticleD3DEffect procEff && _whiteSrv != null &&
+                        !(isSemiTransPass && halfW > 0f))
+                    {
+                        var rCtx = new D3DRenderContext
+                        {
+                            WorldMatrix = Matrix4x4.CreateScale(100f, 100f, 1f) * BuildObjParticleEmitterFallback(item),
+                            NormalMatrix = Matrix4x4.Identity,
+                            ViewProjectionMatrix = prep.ViewProjMatrix,
+                            TextureWidth = 100,
+                            TextureHeight = 100,
+                            HalfScreenWidth = halfW,
+                            HalfScreenHeight = halfH,
+                            Opacity = item.Opacity * opacityMultiplier,
+                            AlphaThreshold = alphaThreshold,
+                            CameraMatrix = item.DrawDescription.Camera,
+                            IsOitPass = isOitPass,
+                            IsSemiTransPass = isSemiTransPass,
+                            IsDepthOnlyPass = isDepthOnlyPass,
+                            DisableLighting = item.DisableLighting,
+                            SceneWind = _activeSceneWind,
+                            Material = mat,
+                            NormalMapSrv = matNormalSrv,
+                            RoughnessMapSrv = matRoughSrv,
+                            CenterPoint3D = item.CenterPoint3D,
+                            FrameSequenceId = _renderFrameSeq,
+                        };
+                        procEff.Render(ctx, d3d, _whiteSrv, rCtx);
+                    }
                 }
 
                 RestoreStandardPipelineState(ctx, activePs, activeSampler);
@@ -2673,9 +3516,14 @@ float4 PS_Dof(PSInput input) : SV_Target
                     IsOitPass = isOitPass,
                     IsSemiTransPass = isSemiTransPass,
                     IsDepthOnlyPass = isDepthOnlyPass,
+                    DisableLighting = item.DisableLighting,
+                    SceneWind = _activeSceneWind,
                     Material = mat,
                     NormalMapSrv = matNormalSrv,
                     RoughnessMapSrv = matRoughSrv,
+                    BoundsCenter = new Vector2(item.BoundsCenterX, item.BoundsCenterY),
+                    CenterPoint3D = item.CenterPoint3D,
+                    FrameSequenceId = _renderFrameSeq,
                 };
 
                 prep.ConfiguredEffect.Render(ctx, d3d, item.Srv, renderContext);
@@ -2697,9 +3545,11 @@ float4 PS_Dof(PSInput input) : SV_Target
             HalfHeight = halfH,
             Opacity = item.Opacity * opacityMultiplier,
             AlphaThreshold = alphaThreshold,
-            MaterialParams = mat.Enabled
-                ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, 1f)
-                : Vector4.Zero,
+            MaterialParams = item.DisableLighting
+                ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, -1f)
+                : (mat.Enabled
+                    ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, 1f)
+                    : Vector4.Zero),
             TintColor = mat.Enabled ? mat.TintColor : Vector4.One,
             EmissiveColor = mat.Enabled ? mat.EmissiveColor : Vector4.Zero,
             DetailParams = mat.Enabled
@@ -2734,6 +3584,83 @@ float4 PS_Dof(PSInput input) : SV_Target
         ctx.PSSetSampler(4, _samplerDetail);
     }
 
+    public static Vector3 ResolveCenterPointOffset(in CenterPoint3DParameters cp, Vector3 localMin, Vector3 localMax)
+    {
+        if (!cp.Enabled) return Vector3.Zero;
+
+        float bx = cp.AlignX switch
+        {
+            D3DCenterAlignX.Origin => 0f,
+            D3DCenterAlignX.Left => localMin.X,
+            D3DCenterAlignX.Center => (localMin.X + localMax.X) * 0.5f,
+            D3DCenterAlignX.Right => localMax.X,
+            _ => 0f,
+        };
+        float by = cp.AlignY switch
+        {
+            D3DCenterAlignY.Origin => 0f,
+            D3DCenterAlignY.Top => localMin.Y,
+            D3DCenterAlignY.Center => (localMin.Y + localMax.Y) * 0.5f,
+            D3DCenterAlignY.Bottom => localMax.Y,
+            _ => 0f,
+        };
+        float bz = cp.AlignZ switch
+        {
+            D3DCenterAlignZ.Origin => 0f,
+            D3DCenterAlignZ.Front => localMax.Z,
+            D3DCenterAlignZ.Center => (localMin.Z + localMax.Z) * 0.5f,
+            D3DCenterAlignZ.Back => localMin.Z,
+            _ => 0f,
+        };
+
+        return new Vector3(bx, by, bz) + cp.CustomOffset;
+    }
+
+    private static void ComputeObjLocalBounds3D(ObjModelData modelData, in Matrix4x4 localM, out Vector3 outMin, out Vector3 outMax)
+    {
+        Vector3 bMin = modelData.HasRefBounds ? modelData.RefBoundsMin : modelData.BoundsMin;
+        Vector3 bMax = modelData.HasRefBounds ? modelData.RefBoundsMax : modelData.BoundsMax;
+        if (Vector3.DistanceSquared(bMax, bMin) < 1e-6f)
+        {
+            bMin = new Vector3(-0.5f, -0.5f, -0.5f);
+            bMax = new Vector3(0.5f, 0.5f, 0.5f);
+        }
+
+        outMin = new Vector3(float.MaxValue);
+        outMax = new Vector3(float.MinValue);
+        for (int c = 0; c < 8; c++)
+        {
+            var corner = new Vector3(
+                (c & 1) == 0 ? bMin.X : bMax.X,
+                (c & 2) == 0 ? bMin.Y : bMax.Y,
+                (c & 4) == 0 ? bMin.Z : bMax.Z);
+            var p = Vector3.Transform(corner, localM);
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) continue;
+            outMin = Vector3.Min(outMin, p);
+            outMax = Vector3.Max(outMax, p);
+        }
+
+        if (outMin.X > outMax.X)
+        {
+            outMin = Vector3.Zero;
+            outMax = Vector3.Zero;
+        }
+    }
+
+    public static Vector3 ComputeObjMirrorOrigin(
+        ObjModelData modelData,
+        in CenterPoint3DParameters cp,
+        bool useBlenderAxis)
+    {
+        if (!cp.Enabled) return Vector3.Zero;
+        Matrix4x4 localM = BuildObjLocalMatrix(modelData, useBlenderAxis);
+        ComputeObjLocalBounds3D(modelData, in localM, out var localMin, out var localMax);
+        Vector3 pivotOffset = ResolveCenterPointOffset(in cp, localMin, localMax);
+        return Matrix4x4.Invert(localM, out var invLocalM)
+            ? Vector3.Transform(pivotOffset, invLocalM)
+            : Vector3.Zero;
+    }
+
     public static Matrix4x4 BuildModelMatrix(RenderItem item)
     {
         var desc = item.DrawDescription;
@@ -2758,9 +3685,22 @@ float4 PS_Dof(PSInput input) : SV_Target
             var Rx = Matrix4x4.CreateRotationX(d2r * -(float)desc.Rotation.X);
             rot = Rz * Ry * Rx;
         }
-        var Tdraw = Matrix4x4.CreateTranslation(desc.Draw);
 
-        return S * Toffset * invertScale * Zoom * rot * Tdraw;
+        Vector3 drawPos = desc.Draw;
+        Matrix4x4 tpivot = Matrix4x4.Identity;
+        if (item.CenterPoint3D.Enabled)
+        {
+            var localMin = new Vector3(item.BoundsCenterX - item.PixelWidth * 0.5f, item.BoundsCenterY - item.PixelHeight * 0.5f, 0f);
+            var localMax = new Vector3(item.BoundsCenterX + item.PixelWidth * 0.5f, item.BoundsCenterY + item.PixelHeight * 0.5f, 0f);
+            Vector3 pivotOffset = ResolveCenterPointOffset(item.CenterPoint3D, localMin, localMax);
+            tpivot = Matrix4x4.CreateTranslation(-pivotOffset);
+            if (item.CenterPoint3D.IsKeepPosition)
+                drawPos += new Vector3(pivotOffset.X * (float)desc.Zoom.X, pivotOffset.Y * (float)desc.Zoom.Y, pivotOffset.Z);
+        }
+
+        var Tdraw = Matrix4x4.CreateTranslation(drawPos);
+
+        return S * Toffset * tpivot * invertScale * Zoom * rot * Tdraw;
     }
 
     public static Matrix4x4 BuildObjLocalMatrix(ObjModelData modelData)
@@ -2915,25 +3855,159 @@ float4 PS_Dof(PSInput input) : SV_Target
             var Rx = Matrix4x4.CreateRotationX(d2r * -(float)desc.Rotation.X);
             rot = Rz * Ry * Rx;
         }
-        var Tdraw = Matrix4x4.CreateTranslation(desc.Draw);
 
-        return localM * Zoom * rot * Tdraw;
+        Vector3 drawPos = desc.Draw;
+        Matrix4x4 tpivot = Matrix4x4.Identity;
+        if (item.CenterPoint3D.Enabled)
+        {
+            ComputeObjLocalBounds3D(modelData, in localM, out var localMin, out var localMax);
+            Vector3 pivotOffset = ResolveCenterPointOffset(item.CenterPoint3D, localMin, localMax);
+            tpivot = Matrix4x4.CreateTranslation(-pivotOffset);
+            if (item.CenterPoint3D.IsKeepPosition)
+                drawPos += new Vector3(pivotOffset.X * zx, pivotOffset.Y * zy, pivotOffset.Z * zScale);
+        }
+
+        var Tdraw = Matrix4x4.CreateTranslation(drawPos);
+
+        return localM * tpivot * Zoom * rot * Tdraw;
+    }
+
+    public static void BuildObjParticleMatrices(RenderItem item, ObjModelData modelData, out Matrix4x4 baseLocal, out Matrix4x4 emitterWorld)
+    {
+        var desc = item.DrawDescription;
+        float d2r = MathF.PI / 180f;
+
+        Matrix4x4 localM = BuildObjLocalMatrix(modelData, item.UseBlenderAxis);
+
+        float zx = (float)desc.Zoom.X;
+        float zy = (float)desc.Zoom.Y;
+        if (desc.Invert) zx = -zx;
+        float zScale = (MathF.Abs(zx) + MathF.Abs(zy)) / 2f;
+        var Zoom = Matrix4x4.CreateScale(zx, zy, zScale);
+
+        Matrix4x4 rot;
+        if (item.UseBlenderAxis)
+        {
+            rot = BlenderAxisMath.ComposeItemRotationBlender(desc.Rotation);
+        }
+        else
+        {
+            var Rz = Matrix4x4.CreateRotationZ(d2r * (float)desc.Rotation.Z);
+            var Ry = Matrix4x4.CreateRotationY(d2r * -(float)desc.Rotation.Y);
+            var Rx = Matrix4x4.CreateRotationX(d2r * -(float)desc.Rotation.X);
+            rot = Rz * Ry * Rx;
+        }
+
+        Vector3 drawPos = desc.Draw;
+        Matrix4x4 tpivot = Matrix4x4.Identity;
+        if (item.CenterPoint3D.Enabled)
+        {
+            ComputeObjLocalBounds3D(modelData, in localM, out var localMin, out var localMax);
+            Vector3 pivotOffset = ResolveCenterPointOffset(item.CenterPoint3D, localMin, localMax);
+            tpivot = Matrix4x4.CreateTranslation(-pivotOffset);
+            if (item.CenterPoint3D.IsKeepPosition)
+                drawPos += new Vector3(pivotOffset.X * zx, pivotOffset.Y * zy, pivotOffset.Z * zScale);
+        }
+
+        baseLocal = localM * tpivot * Zoom;
+        emitterWorld = rot * Matrix4x4.CreateTranslation(drawPos);
+    }
+
+    public static Matrix4x4 BuildObjParticleEmitterFallback(RenderItem item)
+    {
+        var desc = item.DrawDescription;
+        float d2r = MathF.PI / 180f;
+        Matrix4x4 rot = item.UseBlenderAxis
+            ? BlenderAxisMath.ComposeItemRotationBlender(desc.Rotation)
+            : (Matrix4x4.CreateRotationZ(d2r * (float)desc.Rotation.Z)
+               * Matrix4x4.CreateRotationY(d2r * -(float)desc.Rotation.Y)
+               * Matrix4x4.CreateRotationX(d2r * -(float)desc.Rotation.X));
+        return rot * Matrix4x4.CreateTranslation(desc.Draw);
+    }
+
+    private static void ExtractCameraBasisAndPos(in Matrix4x4 cam, out Vector3 camRight, out Vector3 camDown, out Vector3 camWorldPos)
+    {
+        camRight = new Vector3(cam.M11, cam.M21, cam.M31);
+        camDown = new Vector3(cam.M12, cam.M22, cam.M32);
+        camRight = camRight.LengthSquared() > 1e-6f ? Vector3.Normalize(camRight) : Vector3.UnitX;
+        camDown = camDown.LengthSquared() > 1e-6f ? Vector3.Normalize(camDown) : Vector3.UnitY;
+        camWorldPos = ComputeCameraWorldPos(in cam);
+    }
+
+    public static float ResolvePerspectiveDistance(float rawPerspectiveDistance)
+    {
+        if (!float.IsFinite(rawPerspectiveDistance) || rawPerspectiveDistance <= 1e-3f)
+            return 1000f;
+        return Math.Clamp(rawPerspectiveDistance, 10f, 100000f);
+    }
+
+    public static void UnbakeCameraPerspective(
+        in Matrix4x4 rawCamera,
+        float? explicitPerspDist,
+        out Matrix4x4 cleanCamera,
+        out float perspectiveDistance)
+    {
+        cleanCamera = rawCamera;
+        var col2 = new Vector3(rawCamera.M13, rawCamera.M23, rawCamera.M33);
+        var col3 = new Vector3(rawCamera.M14, rawCamera.M24, rawCamera.M34);
+        float col2LenSq = col2.LengthSquared();
+        if (col2LenSq > 1e-10f && col3.LengthSquared() > 1e-16f)
+        {
+            float k = Vector3.Dot(col3, col2) / col2LenSq;
+            float invD = 0.001f - k;
+            perspectiveDistance = invD <= 1e-5f ? 100000f : ResolvePerspectiveDistance(1f / invD);
+            cleanCamera.M14 = 0f;
+            cleanCamera.M24 = 0f;
+            cleanCamera.M34 = 0f;
+            cleanCamera.M44 = 1f;
+        }
+        else
+        {
+            perspectiveDistance = explicitPerspDist.HasValue
+                ? ResolvePerspectiveDistance(explicitPerspDist.Value)
+                : 1000f;
+        }
+    }
+
+    private static float ResolveScenePerspectiveDistance(List<RenderItem> items, in EnvironmentParameters environment)
+    {
+        float firstValid = 0f;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var dd = items[i].DrawDescription;
+            UnbakeCameraPerspective(dd.Camera, dd.PerspectiveDistance, out _, out float pd);
+            if (pd > 1f)
+            {
+                if (MathF.Abs(pd - 1000f) > 0.01f)
+                    return ResolvePerspectiveDistance(pd);
+                if (firstValid <= 1f) firstValid = pd;
+            }
+        }
+        if (environment.FallbackPerspectiveDistance > 1f)
+            return ResolvePerspectiveDistance(environment.FallbackPerspectiveDistance);
+        return firstValid > 1f ? ResolvePerspectiveDistance(firstValid) : 1000f;
     }
 
     private static Matrix4x4 BuildViewProjMatrix(RenderItem item)
     {
-        return BuildViewProjMatrix(item.DrawDescription.Camera);
+        return BuildViewProjMatrix(item.DrawDescription.Camera, item.DrawDescription.PerspectiveDistance ?? 1000f);
     }
 
-    public static Matrix4x4 BuildViewProjMatrix(in Matrix4x4 cameraMatrix)
+    public static Matrix4x4 BuildViewProjMatrix(in Matrix4x4 cameraMatrix, float perspectiveDistance = 1000f)
     {
+        UnbakeCameraPerspective(
+            in cameraMatrix,
+            MathF.Abs(perspectiveDistance - 1000f) > 0.01f ? perspectiveDistance : null,
+            out var cleanCam,
+            out float effPerspDist);
+        float fovScale = effPerspDist / 1000f;
         var d2dProj = new Matrix4x4(
-            1f, 0f, 0f, 0f,
-            0f, 1f, 0f, 0f,
+            fovScale, 0f, 0f, 0f,
+            0f, fovScale, 0f, 0f,
             0f, 0f, 1f, -1f / 1000f,
             0f, 0f, 0f, 1f
         );
-        return cameraMatrix * d2dProj;
+        return cleanCam * d2dProj;
     }
 
     public static bool TryComputeProjectedScreenRect(
@@ -2967,7 +4041,7 @@ float4 PS_Dof(PSInput input) : SV_Target
 
         var primaryDesc = itemGroup[0].DrawDescription;
         bool useBlender = itemGroup[0].UseBlenderAxis;
-        var primaryVp = BuildViewProjMatrix(primaryDesc.Camera);
+        var primaryVp = BuildViewProjMatrix(primaryDesc.Camera, primaryDesc.PerspectiveDistance ?? 1000f);
         float limitW = MathF.Max(screenWidth, 1920f);
         float limitH = MathF.Max(screenHeight, 1080f);
 
@@ -3039,7 +4113,7 @@ float4 PS_Dof(PSInput input) : SV_Target
             if (item.ObjModels == null || item.ObjModels.Count == 0)
                 continue;
 
-            var itemVp = BuildViewProjMatrix(item.DrawDescription.Camera);
+            var itemVp = BuildViewProjMatrix(item.DrawDescription.Camera, item.DrawDescription.PerspectiveDistance ?? 1000f);
             for (int m = 0; m < item.ObjModels.Count; m++)
             {
                 var model = item.ObjModels[m];
@@ -3126,10 +4200,11 @@ float4 PS_Dof(PSInput input) : SV_Target
     public static bool TryComputeProjectedLightRect(
         in Vector3 worldPos,
         in Matrix4x4 cameraMatrix,
-        out Vortice.RawRectF rect)
+        out Vortice.RawRectF rect,
+        float perspectiveDistance = 1000f)
     {
         rect = default;
-        var vp = BuildViewProjMatrix(cameraMatrix);
+        var vp = BuildViewProjMatrix(cameraMatrix, perspectiveDistance);
         var clip = Vector4.Transform(new Vector4(worldPos, 1f), vp);
         if (clip.W <= 0.01f)
             return false;
@@ -3153,6 +4228,8 @@ float4 PS_Dof(PSInput input) : SV_Target
             return false;
         if (ol.Mode == D3DEffect.Effects.D3DOutlineMode.ScreenSpace)
             return false;
+        if (ol.Mode == D3DEffect.Effects.D3DOutlineMode.Auto && ol.Blur > 0.01f)
+            return false;
         if (prep.Item.ObjModels == null)
             return false;
         for (int m = 0; m < prep.Item.ObjModels.Count; m++)
@@ -3166,12 +4243,14 @@ float4 PS_Dof(PSInput input) : SV_Target
     private static bool ShouldUseScreenOutline(PreparedRenderItem prep)
     {
         var ol = prep.Item.Outline;
-        if (!ol.Enabled || ol.Thickness <= 0.001f || ol.Opacity <= 0.001f || prep.Item.Opacity <= 0.001f)
+        if (!ol.Enabled || (ol.Thickness + ol.Blur) <= 0.001f || ol.Opacity <= 0.001f || prep.Item.Opacity <= 0.001f)
             return false;
         if (ol.Mode == D3DEffect.Effects.D3DOutlineMode.ScreenSpace)
             return true;
         if (ol.Mode == D3DEffect.Effects.D3DOutlineMode.Auto)
         {
+            if (ol.Blur > 0.01f)
+                return true;
             if (prep.Item.ObjModels == null)
                 return true;
             for (int m = 0; m < prep.Item.ObjModels.Count; m++)
@@ -3339,7 +4418,7 @@ float4 PS_Dof(PSInput input) : SV_Target
                         _noise3DRenderer.Render(
                             d3d, ctx, _screenOutlineHelper.MaskRtv!, _dsv, _renderWidth, _renderHeight,
                             model, prep.ObjWorldMatrices![m], prep.ObjNormalMatrices![m], prep.ViewProjMatrix,
-                            camWorldPos, halfW, halfH, item.Opacity, item.UseBlenderAxis);
+                            camWorldPos, halfW, halfH, 1.0f, item.UseBlenderAxis);
                     }
                     else
                     {
@@ -3348,7 +4427,7 @@ float4 PS_Dof(PSInput input) : SV_Target
                         var mat = item.Material;
                         _objModelRenderer.RenderModel(
                             d3d, ctx, model, prep.ObjWorldMatrices![m], Matrix4x4.Identity,
-                            prep.ViewProjMatrix, halfW, halfH, item.Opacity, 0.004f,
+                            prep.ViewProjMatrix, halfW, halfH, 1.0f, 0.004f,
                             ObjRenderMode.Silhouette, in mat, null, null);
                     }
                 }
@@ -3365,11 +4444,14 @@ float4 PS_Dof(PSInput input) : SV_Target
                     TextureHeight = (int)item.PixelHeight,
                     HalfScreenWidth = halfW,
                     HalfScreenHeight = halfH,
-                    Opacity = item.Opacity,
+                    Opacity = 1.0f,
                     AlphaThreshold = 0.004f,
                     CameraMatrix = item.DrawDescription.Camera,
                     IsSemiTransPass = false,
                     Material = item.Material,
+                    BoundsCenter = new Vector2(item.BoundsCenterX, item.BoundsCenterY),
+                    CenterPoint3D = item.CenterPoint3D,
+                    FrameSequenceId = _renderFrameSeq,
                 };
                 prep.ConfiguredEffect.Render(ctx, d3d, item.Srv, rCtx);
             }
@@ -3377,12 +4459,13 @@ float4 PS_Dof(PSInput input) : SV_Target
             {
                 _screenOutlineHelper.DrawQuadSilhouette(
                     ctx, item.Srv, prep.WorldMatrix, prep.ViewProjMatrix,
-                    halfW, halfH, item.Opacity, 0.004f);
+                    halfW, halfH, 1.0f, 0.004f);
             }
 
             var scaledOutline = item.Outline;
             scaledOutline.Thickness *= aaScale;
             scaledOutline.Blur *= aaScale;
+            scaledOutline.Opacity *= item.Opacity;
             _screenOutlineHelper.CompositeOutline(ctx, _hdrSceneRtv, _dsv, _renderWidth, _renderHeight, in scaledOutline);
         }
 
@@ -3416,6 +4499,7 @@ float4 PS_Dof(PSInput input) : SV_Target
         DisposeDofTargets();
         DisposeRefractBgTarget();
         _postProcess.DisposeTargets();
+        _workbenchRenderer?.DisposeTargets();
         _shadowPool.ReleaseAll();
     }
 
@@ -3444,6 +4528,9 @@ float4 PS_Dof(PSInput input) : SV_Target
         _lightBuffer.Release();
         _shadowBuffer.Release();
         _bakedTexturePool.ClearAll();
+        _cyclesPathTracer?.Dispose();
+        _cyclesPathTracer = null;
+        _workbenchRenderer?.Release();
 
         _vs?.Dispose(); _vs = null;
         _psOpaque?.Dispose(); _psOpaque = null;
@@ -3483,6 +4570,7 @@ float4 PS_Dof(PSInput input) : SV_Target
         _blendStateOIT?.Dispose(); _blendStateOIT = null;
         _blendStateResolve?.Dispose(); _blendStateResolve = null;
         _blendStateFxaa?.Dispose(); _blendStateFxaa = null;
+        _blendStateAdditive?.Dispose(); _blendStateAdditive = null;
         _depthStateOpaque?.Dispose(); _depthStateOpaque = null;
         _depthStateOIT?.Dispose(); _depthStateOIT = null;
         _depthStateSemiTrans?.Dispose(); _depthStateSemiTrans = null;
@@ -3511,6 +4599,10 @@ float4 PS_Dof(PSInput input) : SV_Target
         _shadowBuffer.Dispose();
         _bakedTexturePool.Dispose();
         _postProcess.Dispose();
+        _cyclesPathTracer?.Dispose();
+        _cyclesPathTracer = null;
+        _workbenchRenderer?.Dispose();
+        _workbenchRenderer = null;
     }
 }
 
@@ -3538,7 +4630,11 @@ internal sealed class RenderItem
     public List<ObjModelData>? ObjModels { get; init; }
     public MaterialOverrideParameters Material { get; init; }
     public D3DEffect.Effects.OutlineParameters Outline { get; set; }
+    public D3DEffect.Effects.CenterPoint3DParameters CenterPoint3D { get; set; }
+    public D3DEffect.MeshDeform.Lattice3DData? Lattice { get; init; }
+    public string? AnimatedModifierStackData { get; init; }
     public bool UseBlenderAxis { get; set; }
+    public bool DisableLighting { get; set; }
 
     public RenderItem CloneWith(DrawDescription desc, D3DEffect.Effects.OutlineParameters outline)
     {
@@ -3561,4 +4657,9 @@ internal sealed class PreparedRenderItem
     public WorldBounds Bounds { get; init; }
     public int OriginalIndex { get; init; }
     public bool IsOitCapable { get; init; }
+    public D3DEffect.Effects.ParticleSimulationConfig? ParticleModelConfig { get; init; }
+    public Matrix4x4[]? ObjBaseLocalMatrices { get; init; }
+    public Matrix4x4[]? ObjBaseNormalMatrices { get; init; }
+    public Matrix4x4 ObjEmitterWorldMatrix { get; init; }
+    public D3DEffect.Effects.ParticleInstanceBuffer? ParticleInstBuf { get; init; }
 }

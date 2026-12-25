@@ -7,6 +7,7 @@ using Iyahon_D3D11Renderer_Core.Lighting;
 using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.Controls;
 using YukkuriMovieMaker.Exo;
+using YukkuriMovieMaker.ItemEditor.CustomVisibilityAttributes;
 using YukkuriMovieMaker.Player.Video;
 using YukkuriMovieMaker.Plugin.Effects;
 
@@ -22,17 +23,38 @@ public class D3DAtmosphereVideoEffect : VideoEffectBase
 {
     public override string Label => "D3D大気・フォグ";
 
-    [Display(GroupName = "距離・高さフォグ", Name = "フォグを有効にする")]
+    [Display(GroupName = "距離・高さフォグ", Name = "フォグ有効")]
     [ToggleSlider]
     public bool EnableFog
     {
         get => enableFog;
-        set => Set(ref enableFog, value);
+        set
+        {
+            if (Set(ref enableFog, value))
+                OnPropertyChanged(nameof(IsVolumetricFogEnabled));
+        }
     }
     private bool enableFog = true;
 
+    public bool IsVolumetricFogEnabled => EnableFog && FogMode == FogMode.Volumetric;
+
+    [Display(GroupName = "距離・高さフォグ", Name = "フォグ方式", Description = "「指数」は自然で滑らかな遠近霧、「ボリュメトリック」は影・光源に反応する3D光筋を描画します。")]
+    [EnumComboBox]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
+    public FogMode FogMode
+    {
+        get => fogMode;
+        set
+        {
+            if (Set(ref fogMode, value))
+                OnPropertyChanged(nameof(IsVolumetricFogEnabled));
+        }
+    }
+    private FogMode fogMode = FogMode.Exponential;
+
     [Display(GroupName = "距離・高さフォグ", Name = "フォグの色")]
     [ColorPicker]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
     public Color FogColor
     {
         get => fogColor;
@@ -42,25 +64,85 @@ public class D3DAtmosphereVideoEffect : VideoEffectBase
 
     [Display(GroupName = "距離・高さフォグ", Name = "最大濃度")]
     [AnimationSlider("F0", "%", 0, 100)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
     public Animation FogDensity { get; } = new Animation(25.0, 0.0, 100.0);
 
     [Display(GroupName = "距離・高さフォグ", Name = "開始距離")]
     [AnimationSlider("F0", "px", 0, 10000)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
     public Animation FogStart { get; } = new Animation(800.0, 0.0, 20000.0);
 
     [Display(GroupName = "距離・高さフォグ", Name = "最大距離")]
     [AnimationSlider("F0", "px", 100, 20000)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
     public Animation FogEnd { get; } = new Animation(4000.0, 100.0, 50000.0);
 
     [Display(GroupName = "距離・高さフォグ", Name = "高さフォグ倍率", Description = "Y座標が低い位置（床面付近）ほど霧を濃くする割合です。")]
     [AnimationSlider("F0", "%", 0, 100)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
     public Animation HeightFogStrength { get; } = new Animation(0.0, 0.0, 100.0);
 
     [Display(GroupName = "距離・高さフォグ", Name = "基準高さ Y")]
     [AnimationSlider("F0", "px", -2000, 2000)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
     public Animation HeightFogBaseY { get; } = new Animation(300.0, -5000.0, 5000.0);
 
-    [Display(GroupName = "ゴッドレイ（光筋）", Name = "ゴッドレイを有効にする", Description = "画面内の光源や明るい空から光の筋を放射状に伸ばします。")]
+    [Display(GroupName = "距離・高さフォグ", Name = "高さ減衰距離", Description = "基準高さから上方向に霧が薄まるスケール（px）です。")]
+    [AnimationSlider("F0", "px", 50, 2000)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
+    public Animation HeightFogFalloff { get; } = new Animation(400.0, 30.0, 5000.0);
+
+    [Display(GroupName = "距離・高さフォグ", Name = "光の散乱", Description = "光源方向を見たときに霧が光って滲む散乱効果の強さです。")]
+    [AnimationSlider("F0", "%", 0, 300)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
+    public Animation FogScattering { get; } = new Animation(50.0, 0.0, 300.0);
+
+    [Display(GroupName = "距離・高さフォグ", Name = "散乱指向性", Description = "値が大きいほど光源の周囲に鋭い光の滲みが出ます。")]
+    [AnimationSlider("F2", "", -0.5, 0.95)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
+    public Animation FogAnisotropy { get; } = new Animation(0.65, -0.5, 0.95);
+
+    [Display(GroupName = "距離・高さフォグ", Name = "背景適用率", Description = "背景（スカイボックスや透過背景）に霧を馴染ませる割合です。")]
+    [AnimationSlider("F0", "%", 0, 100)]
+    [ShowPropertyEditorWhen(nameof(EnableFog), true)]
+    public Animation FogBackgroundBlend { get; } = new Animation(70.0, 0.0, 100.0);
+
+    [Display(GroupName = "ボリュメトリックフォグ", Name = "光筋の強さ", Description = "3Dレイマーチで光源と影から発生する立体的な光筋の明るさです。")]
+    [AnimationSlider("F0", "%", 0, 500)]
+    [ShowPropertyEditorWhen(nameof(IsVolumetricFogEnabled), true)]
+    public Animation VolumetricIntensity { get; } = new Animation(100.0, 0.0, 500.0);
+
+    [Display(GroupName = "ボリュメトリックフォグ", Name = "最大距離")]
+    [AnimationSlider("F0", "px", 200, 20000)]
+    [ShowPropertyEditorWhen(nameof(IsVolumetricFogEnabled), true)]
+    public Animation VolumetricMaxDistance { get; } = new Animation(4000.0, 200.0, 20000.0);
+
+    [Display(GroupName = "ボリュメトリックフォグ", Name = "サンプリング品質")]
+    [EnumComboBox]
+    [ShowPropertyEditorWhen(nameof(IsVolumetricFogEnabled), true)]
+    public VolumetricFogQuality VolumetricQuality
+    {
+        get => volumetricQuality;
+        set => Set(ref volumetricQuality, value);
+    }
+    private VolumetricFogQuality volumetricQuality = VolumetricFogQuality.Medium;
+
+    [Display(GroupName = "ボリュメトリックフォグ", Name = "霧の揺らぎ")]
+    [AnimationSlider("F0", "%", 0, 100)]
+    [ShowPropertyEditorWhen(nameof(IsVolumetricFogEnabled), true)]
+    public Animation VolumetricNoiseStrength { get; } = new Animation(25.0, 0.0, 100.0);
+
+    [Display(GroupName = "ボリュメトリックフォグ", Name = "ノイズサイズ")]
+    [AnimationSlider("F0", "px", 30, 3000)]
+    [ShowPropertyEditorWhen(nameof(IsVolumetricFogEnabled), true)]
+    public Animation VolumetricNoiseScale { get; } = new Animation(300.0, 30.0, 3000.0);
+
+    [Display(GroupName = "ボリュメトリックフォグ", Name = "ノイズ流れ", Description = "アニメーションさせると霧がゆっくり流れます。")]
+    [AnimationSlider("F0", "", -1000, 1000)]
+    [ShowPropertyEditorWhen(nameof(IsVolumetricFogEnabled), true)]
+    public Animation VolumetricNoiseOffset { get; } = new Animation(0.0, -10000.0, 10000.0);
+
+    [Display(GroupName = "ゴッドレイ（光筋）", Name = "ゴッドレイ有効", Description = "画面内の光源や明るい空から光の筋を放射状に伸ばします。")]
     [ToggleSlider]
     public bool EnableGodRays
     {
@@ -73,11 +155,11 @@ public class D3DAtmosphereVideoEffect : VideoEffectBase
     [AnimationSlider("F0", "%", 0, 300)]
     public Animation GodRayIntensity { get; } = new Animation(60.0, 0.0, 300.0);
 
-    [Display(GroupName = "ゴッドレイ（光筋）", Name = "減衰率 (Decay)")]
+    [Display(GroupName = "ゴッドレイ（光筋）", Name = "減衰率")]
     [AnimationSlider("F2", "", 0.80, 0.99)]
     public Animation GodRayDecay { get; } = new Animation(0.95, 0.80, 0.99);
 
-    [Display(GroupName = "ゴッドレイ（光筋）", Name = "散乱長さ (Density)")]
+    [Display(GroupName = "ゴッドレイ（光筋）", Name = "散乱長さ")]
     [AnimationSlider("F2", "", 0.1, 2.0)]
     public Animation GodRayDensity { get; } = new Animation(0.90, 0.1, 2.0);
 
@@ -110,7 +192,20 @@ public class D3DAtmosphereVideoEffect : VideoEffectBase
             FogStart = fogStart,
             FogEnd = fogEnd,
             HeightFogStrength = Math.Clamp((float)HeightFogStrength.GetValue(frame, length, fps) / 100f, 0f, 1f),
-            HeightFogBaseY = (float)HeightFogBaseY.GetValue(frame, length, fps),
+            HeightFogBaseY = BlenderAxisContext.IsBlenderAxisActive
+                ? -(float)HeightFogBaseY.GetValue(frame, length, fps)
+                : (float)HeightFogBaseY.GetValue(frame, length, fps),
+            FogMode = FogMode,
+            HeightFogFalloff = Math.Clamp((float)HeightFogFalloff.GetValue(frame, length, fps), 30f, 5000f),
+            FogScattering = Math.Clamp((float)FogScattering.GetValue(frame, length, fps) / 100f, 0f, 3f),
+            FogAnisotropy = Math.Clamp((float)FogAnisotropy.GetValue(frame, length, fps), -0.5f, 0.95f),
+            FogBackgroundBlend = Math.Clamp((float)FogBackgroundBlend.GetValue(frame, length, fps) / 100f, 0f, 1f),
+            VolumetricIntensity = Math.Clamp((float)VolumetricIntensity.GetValue(frame, length, fps) / 100f, 0f, 5f),
+            VolumetricMaxDistance = Math.Clamp((float)VolumetricMaxDistance.GetValue(frame, length, fps), 200f, 20000f),
+            VolumetricStepCount = (int)VolumetricQuality,
+            VolumetricNoiseStrength = Math.Clamp((float)VolumetricNoiseStrength.GetValue(frame, length, fps) / 100f, 0f, 1f),
+            VolumetricNoiseScale = Math.Clamp((float)VolumetricNoiseScale.GetValue(frame, length, fps), 30f, 3000f),
+            VolumetricNoiseOffset = (float)VolumetricNoiseOffset.GetValue(frame, length, fps),
             EnableGodRays = EnableGodRays,
             GodRayIntensity = Math.Clamp((float)GodRayIntensity.GetValue(frame, length, fps) / 100f, 0f, 3f),
             GodRayDecay = Math.Clamp((float)GodRayDecay.GetValue(frame, length, fps), 0.80f, 0.99f),
@@ -132,6 +227,8 @@ public class D3DAtmosphereVideoEffect : VideoEffectBase
         new IAnimatable[]
         {
             FogDensity, FogStart, FogEnd, HeightFogStrength, HeightFogBaseY,
+            HeightFogFalloff, FogScattering, FogAnisotropy, FogBackgroundBlend,
+            VolumetricIntensity, VolumetricMaxDistance, VolumetricNoiseStrength, VolumetricNoiseScale, VolumetricNoiseOffset,
             GodRayIntensity, GodRayDecay, GodRayDensity
         };
 

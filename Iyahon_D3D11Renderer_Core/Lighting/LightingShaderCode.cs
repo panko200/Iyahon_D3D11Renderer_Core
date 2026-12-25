@@ -65,9 +65,20 @@ Texture2DArray<float>            gShadowArray        : register(t2);
 StructuredBuffer<GpuLightData>   gLights             : register(t3);
 StructuredBuffer<GpuShadowEntry> gShadows            : register(t4);
 Texture2D                        gEnvMap             : register(t5);
+Texture2D                        gWbMatCap           : register(t11);
 SamplerComparisonState           gShadowCmpSampler   : register(s1);
 SamplerState                     gShadowPointSampler : register(s2);
 SamplerState                     gEnvSampler         : register(s3);
+SamplerState                     gWbMatCapSampler    : register(s5);
+
+cbuffer CbWorkbench : register(b2)
+{
+    float4 WbParams0;          // x=Enabled, y=LightingMode(0=Studio,1=MatCap,2=Flat), z=ColorMode(0=Tex,1=Single,2=Random,3=Normal), w=StudioPreset(0..5)
+    float4 WbParams1;          // x=StudioRotRad, y=EnableSpecular, z=MatCapPreset(0..9), w=FlipMatCap
+    float4 WbParams2;          // x=EnableShadow, y=ShadowIntensity, z=HasCustomMatCap, w=ObjectIdLo
+    float4 WbSingleOrObjColor; // rgb=Single/Random linear color, w=ObjectIdHi
+    float4 WbExtra;            // x=Is2DQuad, y=XRayAlpha, z=0, w=0
+};
 
 static const float PI_LGT = 3.14159265;
 
@@ -150,7 +161,39 @@ float LinearizeDepthRH(float ndcDepth, float nearPlane, float farPlane)
     return (nearPlane * farPlane) / max(farPlane - ndcDepth * (farPlane - nearPlane), 1e-5);
 }
 
-float SampleShadowTilePCF(GpuShadowEntry e, float2 localUV, float compareDepth, float filterRadiusLocalUV, float phi, int taps)
+float2 ComputeReceiverPlaneDepthBias(float3 samplePos, float3 N, GpuShadowEntry e, float2 centerUv, float centerDepth, float stepWorld)
+{
+    float3 upRef = abs(N.y) > 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    float3 T1 = normalize(cross(upRef, N));
+    float3 T2 = cross(N, T1);
+
+    float4 p1 = TransformShadowLvp(samplePos + T1 * stepWorld, e);
+    float4 p2 = TransformShadowLvp(samplePos + T2 * stepWorld, e);
+    if (abs(p1.w) < 1e-5 || abs(p2.w) < 1e-5) return float2(0.0, 0.0);
+    p1.xyz /= p1.w;
+    p2.xyz /= p2.w;
+
+    float2 uv1 = float2(p1.x * 0.5 + 0.5, -p1.y * 0.5 + 0.5);
+    float2 uv2 = float2(p2.x * 0.5 + 0.5, -p2.y * 0.5 + 0.5);
+
+    float du1 = uv1.x - centerUv.x;
+    float dv1 = uv1.y - centerUv.y;
+    float dz1 = p1.z - centerDepth;
+
+    float du2 = uv2.x - centerUv.x;
+    float dv2 = uv2.y - centerUv.y;
+    float dz2 = p2.z - centerDepth;
+
+    float det = du1 * dv2 - dv1 * du2;
+    if (abs(det) < 1e-10) return float2(0.0, 0.0);
+    float invDet = 1.0 / det;
+    return float2(
+        (dv2 * dz1 - dv1 * dz2) * invDet,
+        (-du2 * dz1 + du1 * dz2) * invDet
+    );
+}
+
+float SampleShadowTilePCF(GpuShadowEntry e, float2 localUV, float compareDepth, float filterRadiusLocalUV, float phi, int taps, float2 dzDuv)
 {
     float rcpPage = CameraForwardAndRcpPageSize.w;
     float slice = e.BiasAndParams.w;
@@ -167,7 +210,8 @@ float SampleShadowTilePCF(GpuShadowEntry e, float2 localUV, float compareDepth, 
     {
         float2 offset = VogelDiskSample(i, taps, phi) * filterRadiusLocalUV;
         float2 puv = LocalToPageUV(localUV + offset, e.AtlasUvRect, rcpPage);
-        sum += gShadowArray.SampleCmpLevelZero(gShadowCmpSampler, float3(puv, slice), compareDepth);
+        float planeShift = clamp(dot(offset, dzDuv), -0.015, 0.015);
+        sum += gShadowArray.SampleCmpLevelZero(gShadowCmpSampler, float3(puv, slice), compareDepth + planeShift);
     }
     return sum / float(taps);
 }
@@ -195,7 +239,7 @@ float SampleDirectionalCSM(int startIdx, int cascadeCount, float3 worldPos, floa
 
     float tileRes = max(e.ExtraParams.w, 1.0);
     float worldPerTexel = max(e.ExtraParams.z, 0.001);
-    float3 samplePos = worldPos + N * (e.BiasAndParams.y * worldPerTexel * saturate(1.0 - ndl * 0.7));
+    float3 samplePos = worldPos + N * (e.BiasAndParams.y * min(worldPerTexel, 3.5) * saturate(1.0 - ndl * 0.7));
 
     float4 sp = TransformShadowLvp(samplePos, e);
     if (abs(sp.w) < 1e-6) return 1.0;
@@ -206,13 +250,15 @@ float SampleDirectionalCSM(int startIdx, int cascadeCount, float3 worldPos, floa
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth < 0.0 || depth > 1.0)
         return 1.0;
 
+    float2 dzDuv = ComputeReceiverPlaneDepthBias(samplePos, N, e, uv, depth, max(worldPerTexel, 0.5));
     float bias = e.BiasAndParams.x * (0.25 + 0.75 * (1.0 - ndl));
     float phi = InterleavedGradientNoise(screenPos) * 6.2831853;
     int taps = GetShadowTapCount();
-    float baseWorldBlur = 4.0 * ShadowSoftness * lightSoftness;
-    float filterUV = clamp(baseWorldBlur / max(worldPerTexel * tileRes, 1.0), 1.0 / tileRes, 0.035);
+    float softMul = ShadowSoftness * lightSoftness;
+    float filterUV = (softMul <= 0.001) ? 0.0
+        : clamp(max((2.5 * softMul) / tileRes, (12.0 * softMul) / max(worldPerTexel * tileRes, 1.0)), 0.0, 0.045);
 
-    float shadow = SampleShadowTilePCF(e, uv, depth - bias, filterUV, phi, taps);
+    float shadow = SampleShadowTilePCF(e, uv, depth - bias, filterUV, phi, taps, dzDuv);
 
     float splitFar = e.ExtraParams.x;
     float blendWidth = e.ExtraParams.y;
@@ -224,7 +270,7 @@ float SampleDirectionalCSM(int startIdx, int cascadeCount, float3 worldPos, floa
             float t = saturate((viewDist - (splitFar - blendWidth)) / blendWidth);
             float nWorldPerTexel = max(ne.ExtraParams.z, 0.001);
             float nTileRes = max(ne.ExtraParams.w, 1.0);
-            float3 nSamplePos = worldPos + N * (ne.BiasAndParams.y * nWorldPerTexel * saturate(1.0 - ndl * 0.7));
+            float3 nSamplePos = worldPos + N * (ne.BiasAndParams.y * min(nWorldPerTexel, 3.5) * saturate(1.0 - ndl * 0.7));
             float4 nsp = TransformShadowLvp(nSamplePos, ne);
             if (abs(nsp.w) > 1e-6)
             {
@@ -232,8 +278,10 @@ float SampleDirectionalCSM(int startIdx, int cascadeCount, float3 worldPos, floa
                 float2 nuv = float2(nsp.x * 0.5 + 0.5, -nsp.y * 0.5 + 0.5);
                 if (nuv.x >= 0.0 && nuv.x <= 1.0 && nuv.y >= 0.0 && nuv.y <= 1.0 && nsp.z >= 0.0 && nsp.z <= 1.0)
                 {
-                    float nFilterUV = clamp(baseWorldBlur / max(nWorldPerTexel * nTileRes, 1.0), 1.0 / nTileRes, 0.035);
-                    float nShadow = SampleShadowTilePCF(ne, nuv, nsp.z - bias, nFilterUV, phi, min(taps, 8));
+                    float2 nDzDuv = ComputeReceiverPlaneDepthBias(nSamplePos, N, ne, nuv, nsp.z, max(nWorldPerTexel, 0.5));
+                    float nFilterUV = (softMul <= 0.001) ? 0.0
+                        : clamp(max((2.5 * softMul) / nTileRes, (12.0 * softMul) / max(nWorldPerTexel * nTileRes, 1.0)), 0.0, 0.045);
+                    float nShadow = SampleShadowTilePCF(ne, nuv, nsp.z - bias, nFilterUV, phi, min(taps, 8), nDzDuv);
                     shadow = lerp(shadow, nShadow, t);
                 }
             }
@@ -250,11 +298,13 @@ float SampleSpotShadow(int startIdx, float3 worldPos, float3 lightPos, float3 N,
     if (e.BiasAndParams.w < 0.0) return 1.0;
 
     float dist = max(length(worldPos - lightPos), 1.0);
+    float nearP = max(e.ExtraParams.x, 1.0);
+    float farP = max(e.ExtraParams.y, nearP + 10.0);
     float tanHalfFov = max(e.ExtraParams.z, 0.01);
     float tileRes = max(e.ExtraParams.w, 1.0);
     float worldPerTexel = (2.0 * dist * tanHalfFov) / tileRes;
 
-    float3 samplePos = worldPos + N * (e.BiasAndParams.y * worldPerTexel * saturate(1.0 - ndl * 0.65));
+    float3 samplePos = worldPos + N * (e.BiasAndParams.y * min(worldPerTexel, 3.5) * saturate(1.0 - ndl * 0.65));
     float4 sp = TransformShadowLvp(samplePos, e);
     if (sp.w <= 0.0001) return 1.0;
     sp.xyz /= sp.w;
@@ -264,13 +314,17 @@ float SampleSpotShadow(int startIdx, float3 worldPos, float3 lightPos, float3 N,
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth <= 0.0 || depth >= 1.0)
         return 1.0;
 
-    float bias = e.BiasAndParams.x * saturate(400.0 / max(dist, 50.0)) * (0.3 + 0.7 * (1.0 - ndl));
+    float2 dzDuv = ComputeReceiverPlaneDepthBias(samplePos, N, e, uv, depth, max(worldPerTexel, 0.5));
+    float dzdd = (nearP * farP) / max((farP - nearP) * dist * dist, 1.0);
+    float worldBias = e.BiasAndParams.x * 2000.0;
+    float bias = clamp(worldBias * dzdd * (0.35 + 0.65 * (1.0 - ndl)), 1e-6, 0.005);
     float phi = InterleavedGradientNoise(screenPos) * 6.2831853;
     int taps = GetShadowTapCount();
-    float worldBlur = 3.5 * ShadowSoftness * lightSoftness;
-    float filterUV = clamp(worldBlur / max(2.0 * dist * tanHalfFov, 1.0), 1.0 / tileRes, 0.035);
+    float softMul = ShadowSoftness * lightSoftness;
+    float filterUV = (softMul <= 0.001) ? 0.0
+        : clamp(max((2.5 * softMul) / tileRes, (12.0 * softMul) / max(2.0 * dist * tanHalfFov, 1.0)), 0.0, 0.045);
 
-    return SampleShadowTilePCF(e, uv, depth - bias, filterUV, phi, taps);
+    return SampleShadowTilePCF(e, uv, depth - bias, filterUV, phi, taps, dzDuv);
 }
 
 float SampleAreaShadowPCSS(int startIdx, float3 worldPos, float3 lightPos, float3 N, float ndl, float2 screenPos, float lightSoftness)
@@ -286,12 +340,15 @@ float SampleAreaShadowPCSS(int startIdx, float3 worldPos, float3 lightPos, float
     float pageSize = max(CameraWorldPosAndPageSize.w, 128.0);
     float tileRes = max(e.AtlasUvRect.z * pageSize, 1.0);
 
-    float distApprox = max(length(worldPos - lightPos) + nearP, nearP);
-    float worldPerTexel = (2.0 * distApprox * tanHalfFov) / tileRes;
+    float4 sp0 = TransformShadowLvp(worldPos, e);
+    if (sp0.w <= 0.0001) return 1.0;
+    float zView0 = max(sp0.w, nearP);
+    float worldPerTexel = (2.0 * zView0 * tanHalfFov) / tileRes;
 
-    float3 samplePos = worldPos + N * (e.BiasAndParams.y * worldPerTexel * saturate(1.0 - ndl * 0.65));
+    float3 samplePos = worldPos + N * (e.BiasAndParams.y * min(worldPerTexel, 3.5) * saturate(1.0 - ndl * 0.65));
     float4 sp = TransformShadowLvp(samplePos, e);
     if (sp.w <= 0.0001) return 1.0;
+    float distPlanar = max(sp.w, nearP);
     sp.xyz /= sp.w;
 
     float2 uv = float2(sp.x * 0.5 + 0.5, -sp.y * 0.5 + 0.5);
@@ -299,12 +356,16 @@ float SampleAreaShadowPCSS(int startIdx, float3 worldPos, float3 lightPos, float
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth <= 0.0 || depth >= 1.0)
         return 1.0;
 
-    float edgeFade = smoothstep(0.0, 0.03, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
-    float bias = e.BiasAndParams.x * saturate(400.0 / max(distApprox, 50.0)) * (0.3 + 0.7 * (1.0 - ndl));
+    float edgeFade = smoothstep(0.0, 0.012, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    float2 dzDuv = ComputeReceiverPlaneDepthBias(samplePos, N, e, uv, depth, max(worldPerTexel, 0.5));
+    float dzdd = (nearP * farP) / max((farP - nearP) * distPlanar * distPlanar, 1.0);
+    float worldBias = e.BiasAndParams.x * 2000.0;
+    float bias = clamp(worldBias * dzdd * (0.35 + 0.65 * (1.0 - ndl)), 1e-6, 0.005);
+    float softMul = ShadowSoftness * lightSoftness;
 
-    if (EnableSoftShadow < 0.5)
+    if (EnableSoftShadow < 0.5 || softMul <= 0.001)
     {
-        float hardShadow = SampleShadowTilePCF(e, uv, depth - bias, 0.0, 0.0, 1);
+        float hardShadow = SampleShadowTilePCF(e, uv, depth - bias, 0.0, 0.0, 1, dzDuv);
         return lerp(1.0, hardShadow, edgeFade);
     }
 
@@ -316,14 +377,22 @@ float SampleAreaShadowPCSS(int startIdx, float3 worldPos, float3 lightPos, float
     float searchRadiusUV = clamp(
         (lightRadiusWorld * max(receiverLin - nearP, 0.0) / max(receiverLin, nearP))
         / max(2.0 * receiverLin * tanHalfFov, 1.0)
-        * ShadowSoftness * lightSoftness,
-        2.0 / tileRes,
-        0.06);
+        * softMul,
+        1.5 / tileRes,
+        0.045);
 
-    int searchTaps = (ShadowQuality <= 1) ? 8 : 16;
+    int searchTaps = (ShadowQuality <= 1) ? 12 : 20;
     float blockerSum = 0.0;
     float blockerCount = 0.0;
     float searchBias = bias * 1.5;
+
+    float2 centerPuv = LocalToPageUV(uv, e.AtlasUvRect, rcpPage);
+    float centerDepth = gShadowArray.SampleLevel(gShadowPointSampler, float3(centerPuv, slice), 0).r;
+    if (centerDepth < depth - searchBias)
+    {
+        blockerSum += centerDepth;
+        blockerCount += 1.0;
+    }
 
     [loop]
     for (int i = 0; i < searchTaps; i++)
@@ -331,7 +400,8 @@ float SampleAreaShadowPCSS(int startIdx, float3 worldPos, float3 lightPos, float
         float2 offset = VogelDiskSample(i, searchTaps, phi) * searchRadiusUV;
         float2 puv = LocalToPageUV(uv + offset, e.AtlasUvRect, rcpPage);
         float sampleDepth = gShadowArray.SampleLevel(gShadowPointSampler, float3(puv, slice), 0).r;
-        if (sampleDepth < depth - searchBias)
+        float planeShift = clamp(dot(offset, dzDuv), -0.015, 0.015);
+        if (sampleDepth < depth + planeShift - searchBias)
         {
             blockerSum += sampleDepth;
             blockerCount += 1.0;
@@ -339,18 +409,19 @@ float SampleAreaShadowPCSS(int startIdx, float3 worldPos, float3 lightPos, float
     }
 
     if (blockerCount < 0.5)
-        return 1.0;
+    {
+        float tightShadow = SampleShadowTilePCF(e, uv, depth - bias, 1.0 / tileRes, phi, 4, dzDuv);
+        return lerp(1.0, tightShadow, edgeFade);
+    }
 
     float avgBlockerDepth = blockerSum / blockerCount;
     float blockerLin = LinearizeDepthRH(avgBlockerDepth, nearP, farP);
-    float penumbraWorld = lightRadiusWorld * max(receiverLin - blockerLin, 0.0) / max(blockerLin, nearP);
-    float filterUV = clamp(
-        (penumbraWorld * ShadowSoftness * lightSoftness) / max(2.0 * receiverLin * tanHalfFov, 1.0),
-        1.0 / tileRes,
-        0.06);
+    float penumbraWorld = min(lightRadiusWorld * max(receiverLin - blockerLin, 0.0) / max(blockerLin, nearP), receiverLin * tanHalfFov * 0.25);
+    float penumbraUV = (penumbraWorld * softMul) / max(2.0 * receiverLin * tanHalfFov, 1.0);
+    float filterUV = clamp(max(penumbraUV, (1.5 * softMul) / tileRes), 0.0, 0.045);
 
     int pcfTaps = GetShadowTapCount();
-    float softShadow = SampleShadowTilePCF(e, uv, depth - bias, filterUV, phi, pcfTaps);
+    float softShadow = SampleShadowTilePCF(e, uv, depth - bias, filterUV, phi, pcfTaps, dzDuv);
     return lerp(1.0, softShadow, edgeFade);
 }
 
@@ -374,9 +445,11 @@ float SamplePointShadow(int startIdx, int count, float3 worldPos, float3 lightPo
     GpuShadowEntry e0 = gShadows[startIdx + face0];
     if (e0.BiasAndParams.w < 0.0) return 1.0;
 
+    float nearP = max(e0.ExtraParams.x, 1.0);
+    float farP = max(e0.ExtraParams.y, nearP + 10.0);
     float tileRes = max(e0.ExtraParams.w, 1.0);
     float worldPerTexel = (2.0 * dist) / tileRes;
-    float3 samplePos = worldPos + N * (e0.BiasAndParams.y * worldPerTexel * saturate(1.0 - ndl * 0.65));
+    float3 samplePos = worldPos + N * (e0.BiasAndParams.y * min(worldPerTexel, 3.5) * saturate(1.0 - ndl * 0.65));
 
     float3 d = samplePos - lightPos;
     int face = GetCubeFaceIndex(d);
@@ -391,27 +464,32 @@ float SamplePointShadow(int startIdx, int count, float3 worldPos, float3 lightPo
     float depth = sp.z;
     if (depth <= 0.0 || depth >= 1.0) return 1.0;
 
-    float bias = e.BiasAndParams.x * saturate(400.0 / max(dist, 50.0)) * (0.3 + 0.7 * (1.0 - ndl));
+    float3 absD = abs(d);
+    float faceDepth = max(max(absD.x, absD.y), max(absD.z, 1.0));
+    float dzdd = (nearP * farP) / max((farP - nearP) * faceDepth * faceDepth, 1.0);
+    float worldBias = max(e.BiasAndParams.x * 2000.0, min(worldPerTexel, 3.5) * (0.25 + 0.75 * (1.0 - ndl)));
+    float bias = clamp(worldBias * dzdd * (0.35 + 0.65 * (1.0 - ndl)), 1e-6, 0.005);
     int taps = GetShadowTapCount();
     float phi = InterleavedGradientNoise(screenPos) * 6.2831853;
+    float softMul = ShadowSoftness * lightSoftness;
+    float2 dzDuv = ComputeReceiverPlaneDepthBias(samplePos, N, e, uv, depth, max(worldPerTexel, 0.5));
 
-    if (EnableSoftShadow < 0.5 || taps <= 1)
+    if (EnableSoftShadow < 0.5 || taps <= 1 || softMul <= 0.001)
     {
-        return SampleShadowTilePCF(e, uv, depth - bias, 0.0, phi, 1);
+        return SampleShadowTilePCF(e, uv, depth - bias, 0.0, phi, 1, dzDuv);
     }
 
-    float worldBlurRadius = 3.5 * ShadowSoftness * lightSoftness;
-    float uvRadius = clamp(worldBlurRadius / max(2.0 * dist, 1.0), 1.0 / tileRes, 0.04);
+    float worldBlurRadius = max(12.0 * softMul, 2.5 * softMul * worldPerTexel);
+    float uvRadius = clamp(worldBlurRadius / max(2.0 * faceDepth, 1.0), 0.0, 0.045);
 
     if (uv.x > 0.05 && uv.x < 0.95 && uv.y > 0.05 && uv.y < 0.95)
     {
-        return SampleShadowTilePCF(e, uv, depth - bias, uvRadius, phi, taps);
+        return SampleShadowTilePCF(e, uv, depth - bias, uvRadius, phi, taps, dzDuv);
     }
 
-    float3 dirN = normalize(d);
-    float3 upRef = abs(dirN.y) > 0.9 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
-    float3 tangent = normalize(cross(upRef, dirN));
-    float3 bitangent = cross(dirN, tangent);
+    float3 upRef = abs(N.y) > 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    float3 tangent = normalize(cross(upRef, N));
+    float3 bitangent = cross(N, tangent);
     float rcpPage = CameraForwardAndRcpPageSize.w;
 
     float sum = 0.0;
@@ -555,8 +633,8 @@ float3 EvaluateProceduralEnv(float3 R, float roughness)
     float windowPanel = smoothstep(0.55, 0.92, dot(d, normalize(float3(-0.78, -0.35, 0.52))));
 
     float gloss = pow(1.0 - roughness, 2.0);
-    sharpEnv += float3(1.55, 1.50, 1.42) * softboxSpec * (0.25 + 0.75 * gloss);
-    sharpEnv += float3(0.65, 0.78, 0.95) * windowPanel * (0.2 + 0.6 * gloss);
+    sharpEnv += float3(0.65, 0.63, 0.60) * softboxSpec * (0.20 + 0.80 * gloss);
+    sharpEnv += float3(0.30, 0.36, 0.44) * windowPanel * (0.15 + 0.65 * gloss);
 
     float3 diffuseBlur = EvaluateHemisphereAmbient(d);
     return lerp(sharpEnv, diffuseBlur, saturate(roughness * roughness * 0.92));
@@ -679,6 +757,12 @@ OpaqueMrtOutput PackOpaqueMrt(
     float3 nCam = WorldToCamNormal(worldNormal);
     o.NormalRough = float4(nCam, effRough);
 
+    if (WbParams0.x > 0.5)
+    {
+        o.SpecMeta = float4(WbParams2.w, WbSingleOrObjColor.w, WbExtra.x, 1.0);
+        return o;
+    }
+
     float m = saturate(metallic);
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), saturate(albedoLinear), m);
     f0 = lerp(f0, float3(0.04, 0.04, 0.04), cc * 0.5);
@@ -748,6 +832,430 @@ float3 EvalPbrDirect(
     return d + s;
 }
 
+// --- Blender Workbench Shading Engine ---
+
+float3 WbRotateY(float3 v, float rad)
+{
+    float s, c;
+    sincos(rad, s, c);
+    return float3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+
+float3 WbResolveBaseColor(float3 albedoLinear, float3 nCam)
+{
+    float mode = WbParams0.z;
+    if (mode < 0.5) return albedoLinear;
+    if (mode < 2.5) return WbSingleOrObjColor.rgb;
+    float3 enc = saturate(float3(nCam.x, -nCam.y, nCam.z) * 0.5 + 0.5);
+    return SrgbToLinearUnclamped(enc);
+}
+
+void WbComputeLightWeightAndDir(
+    int lightIdx,
+    float3 worldPos,
+    float3 worldNormal,
+    out float3 outL,
+    out float outNdl,
+    out float outAttenuation,
+    out float outConeFade)
+{
+    float lightType = gLights[lightIdx].PositionAndType.w;
+    float3 lightPos = gLights[lightIdx].PositionAndType.xyz;
+    float3 lightDir = gLights[lightIdx].DirectionAndIntensity.xyz;
+    float range = gLights[lightIdx].ColorAndRange.w;
+
+    outL = float3(0.0, 1.0, 0.0);
+    outNdl = 0.0;
+    outAttenuation = 0.0;
+    outConeFade = 0.0;
+
+    if (lightType < 0.5)
+    {
+        // Directional
+        outL = -normalize(lightDir);
+        outAttenuation = 1.0;
+        outNdl = saturate(dot(worldNormal, outL));
+        outConeFade = smoothstep(0.0, 0.08, outNdl);
+        return;
+    }
+
+    if (lightType > 2.5)
+    {
+        // Area light (rectangular closest-point + front-hemisphere check)
+        float areaWidth = gLights[lightIdx].SpotAndAreaParams.z;
+        float areaHeight = gLights[lightIdx].SpotAndAreaParams.w;
+        float3 forward = normalize(lightDir);
+        float3 rightBasis = gLights[lightIdx].AreaRightAndSoftness.xyz;
+        if (dot(rightBasis, rightBasis) < 0.001)
+        {
+            float3 upFallback = abs(forward.y) > 0.9 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+            rightBasis = normalize(cross(forward, upFallback));
+        }
+        else
+        {
+            rightBasis = normalize(rightBasis);
+        }
+        float3 upBasis = normalize(cross(rightBasis, forward));
+
+        float3 toPixel = worldPos - lightPos;
+        float distForward = dot(toPixel, forward);
+        if (distForward <= 0.0) return;
+
+        float distRight = dot(toPixel, rightBasis);
+        float distUp = dot(toPixel, upBasis);
+        float halfW = areaWidth * 0.5;
+        float halfH = areaHeight * 0.5;
+
+        float3 closestPoint = lightPos
+            + rightBasis * clamp(distRight, -halfW, halfW)
+            + upBasis * clamp(distUp, -halfH, halfH);
+
+        float3 toLight = closestPoint - worldPos;
+        float dist = length(toLight);
+        if (dist >= range) return;
+
+        outL = toLight / max(dist, 0.001);
+        float rangeFade = saturate(1.0 - dist / max(range, 0.001));
+        float cosInner = gLights[lightIdx].SpotAndAreaParams.x;
+        float cosOuter = gLights[lightIdx].SpotAndAreaParams.y;
+        float emitCos = saturate(dot(-outL, forward));
+        if (emitCos <= cosOuter) return;
+
+        float spreadFade = saturate((emitCos - cosOuter) / max(cosInner - cosOuter, 0.001));
+        outAttenuation = (rangeFade * rangeFade) * emitCos * spreadFade;
+        outNdl = saturate(dot(worldNormal, outL));
+        outConeFade = smoothstep(0.0, 0.25, spreadFade) * smoothstep(0.0, 0.15, rangeFade) * smoothstep(0.0, 0.12, outNdl);
+        return;
+    }
+
+    // Point (1) / Spot (2)
+    float3 toLightPS = lightPos - worldPos;
+    float distPS = length(toLightPS);
+    if (distPS >= range) return;
+
+    outL = toLightPS / max(distPS, 0.001);
+    float rangeFadePS = saturate(1.0 - distPS / max(range, 0.001));
+    outAttenuation = rangeFadePS * rangeFadePS;
+    outNdl = saturate(dot(worldNormal, outL));
+
+    if (lightType > 1.5)
+    {
+        float cosInnerPS = gLights[lightIdx].SpotAndAreaParams.x;
+        float cosOuterPS = gLights[lightIdx].SpotAndAreaParams.y;
+        float spotCos = dot(-outL, normalize(lightDir));
+        if (spotCos <= cosOuterPS)
+        {
+            outAttenuation = 0.0;
+            return;
+        }
+        float spreadFadePS = saturate((spotCos - cosOuterPS) / max(cosInnerPS - cosOuterPS, 0.001));
+        outAttenuation *= spreadFadePS;
+        outConeFade = smoothstep(0.0, 0.25, spreadFadePS) * smoothstep(0.0, 0.15, rangeFadePS) * smoothstep(0.0, 0.12, outNdl);
+    }
+    else
+    {
+        outConeFade = smoothstep(0.0, 0.15, rangeFadePS) * smoothstep(0.0, 0.12, outNdl);
+    }
+}
+
+float WbComputePrimaryShadow(float3 worldPos, float3 worldNormal, float2 screenPos)
+{
+    if (WbParams2.x < 0.5 || EnableShadow < 0.5 || LightCount <= 0 || ShadowEntryCount <= 0)
+        return 1.0;
+
+    float3 N = normalize(worldNormal);
+    int bestIdx = -1;
+    float bestWeight = 0.0;
+    float bestFade = 0.0;
+    float bestNdl = 0.0;
+
+    [loop]
+    for (int i = 0; i < LightCount; i++)
+    {
+        if (gLights[i].ShadowMeta.x < 0) continue;
+        float intensity = gLights[i].DirectionAndIntensity.w;
+        if (intensity <= 0.0001) continue;
+
+        float3 L;
+        float ndl, atten, coneFade;
+        WbComputeLightWeightAndDir(i, worldPos, N, L, ndl, atten, coneFade);
+
+        if (gLights[i].PositionAndType.w < 0.5)
+        {
+            bestIdx = i;
+            bestFade = coneFade;
+            bestNdl = ndl;
+            break;
+        }
+
+        float w = coneFade * intensity;
+        if (w > bestWeight)
+        {
+            bestWeight = w;
+            bestIdx = i;
+            bestFade = coneFade;
+            bestNdl = ndl;
+        }
+    }
+
+    if (bestIdx < 0 || bestFade <= 0.001)
+        return 1.0;
+
+    float vis = GetLightShadowFactor(bestIdx, worldPos, N, max(bestNdl, 0.001), screenPos);
+    return lerp(1.0, vis, bestFade);
+}
+
+float3 WbEvaluateStudio(float3 baseColor, float3 nCam, float3 vCam, float roughness, float metallic, float shadowVis)
+{
+    float preset = WbParams0.w;
+    float rot = WbParams1.x;
+    bool useSpec = WbParams1.y > 0.5;
+    float3 n = normalize(nCam);
+    float3 v = normalize(vCam);
+
+    // YMM4 camera space: +X right, -Y up, +Z toward viewer (linear intensities calibrated below 1.0 clip)
+    float3 kDir = normalize(float3(0.54, -0.48, 0.69));
+    float3 fDir = normalize(float3(-0.72, -0.18, 0.52));
+    float3 rDir = normalize(float3(-0.20, -0.48, -0.78));
+
+    float3 kCol = float3(0.60, 0.58, 0.55);
+    float3 fCol = float3(0.15, 0.17, 0.22);
+    float3 rCol = float3(0.18, 0.20, 0.23);
+    float3 ambSky = float3(0.11, 0.12, 0.15);
+    float3 ambGnd = float3(0.05, 0.05, 0.05);
+    float wrap = 0.05;
+    float specBoost = 1.0;
+
+    if (preset > 0.5 && preset < 1.5)
+    {
+        // Outdoor
+        kDir = normalize(float3(0.52, -0.76, 0.39));
+        fDir = normalize(float3(-0.60, -0.25, 0.50));
+        rDir = normalize(float3(0.10, 0.70, -0.50));
+        kCol = float3(0.72, 0.65, 0.52);
+        fCol = float3(0.18, 0.26, 0.38);
+        rCol = float3(0.12, 0.11, 0.08);
+        ambSky = float3(0.14, 0.20, 0.30);
+        ambGnd = float3(0.07, 0.06, 0.04);
+    }
+    else if (preset >= 1.5 && preset < 2.5)
+    {
+        // Rim
+        kDir = normalize(float3(0.38, -0.50, 0.55));
+        fDir = normalize(float3(-0.82, -0.22, -0.45));
+        rDir = normalize(float3(0.75, -0.30, -0.55));
+        kCol = float3(0.42, 0.43, 0.46);
+        fCol = float3(0.42, 0.48, 0.60);
+        rCol = float3(0.52, 0.46, 0.38);
+        ambSky = float3(0.07, 0.08, 0.10);
+        ambGnd = float3(0.03, 0.03, 0.04);
+        specBoost = 1.4;
+    }
+    else if (preset >= 2.5 && preset < 3.5)
+    {
+        // Soft clay
+        kDir = normalize(float3(0.40, -0.58, 0.71));
+        fDir = normalize(float3(-0.65, -0.35, 0.62));
+        rDir = normalize(float3(0.0, 0.55, -0.60));
+        kCol = float3(0.46, 0.45, 0.44);
+        fCol = float3(0.24, 0.25, 0.26);
+        rCol = float3(0.14, 0.14, 0.16);
+        ambSky = float3(0.16, 0.16, 0.18);
+        ambGnd = float3(0.10, 0.10, 0.11);
+        wrap = 0.25;
+        specBoost = 0.45;
+    }
+    else if (preset >= 3.5)
+    {
+        // Paint
+        kDir = normalize(float3(0.28, -0.55, 0.78));
+        fDir = normalize(float3(-0.55, -0.30, 0.75));
+        rDir = normalize(float3(0.0, 0.45, 0.50));
+        kCol = float3(0.32, 0.32, 0.32);
+        fCol = float3(0.20, 0.20, 0.20);
+        rCol = float3(0.12, 0.12, 0.12);
+        ambSky = float3(0.22, 0.22, 0.22);
+        ambGnd = float3(0.18, 0.18, 0.18);
+        wrap = 0.50;
+        specBoost = 0.20;
+    }
+
+    kDir = normalize(WbRotateY(kDir, rot));
+    fDir = normalize(WbRotateY(fDir, rot));
+    rDir = normalize(WbRotateY(rDir, rot));
+
+    float kNdl = saturate((dot(n, kDir) + wrap) / (1.0 + wrap));
+    float fNdl = saturate((dot(n, fDir) + wrap) / (1.0 + wrap));
+    float rNdl = saturate(dot(n, rDir));
+
+    float upFactor = saturate(-n.y * 0.5 + 0.5);
+    float3 ambient = lerp(ambGnd, ambSky, upFactor);
+    float effShadow = lerp(1.0 - WbParams2.y, 1.0, shadowVis);
+    float fillShadow = lerp(1.0 - WbParams2.y * 0.25, 1.0, shadowVis);
+    float3 diffuse = baseColor * ((ambient + fCol * fNdl + rCol * rNdl) * fillShadow + kCol * kNdl * effShadow);
+
+    float3 specTerm = float3(0.0, 0.0, 0.0);
+    if (useSpec)
+    {
+        float rEff = clamp(roughness >= 0.0 ? roughness : DefaultRoughness, 0.12, 0.95);
+        float specExp = lerp(96.0, 14.0, rEff);
+        float specAmp = lerp(0.55, 0.10, rEff) * specBoost;
+        float3 H = normalize(v + kDir);
+        float ndh = saturate(dot(n, H));
+        float specScalar = pow(ndh, specExp) * specAmp * saturate(dot(n, kDir) * 4.0) * effShadow;
+        float3 specTint = lerp(float3(1.0, 1.0, 1.0), baseColor, saturate(metallic) * 0.75);
+        specTerm = kCol * specTint * specScalar;
+    }
+
+    return diffuse + specTerm;
+}
+
+float3 WbEvaluateMatCap(float3 baseColor, float3 nCam, float3 vCam, float shadowVis)
+{
+    float3 n = normalize(nCam);
+    float3 v = normalize(vCam);
+
+    // Duff/Frisvad view-aligned orthonormal basis so MatCap tracks view vector cleanly
+    float vz = max(v.z, -0.98);
+    float inv = 1.0 / (1.0 + vz);
+    float3 b1 = float3(1.0 - v.x * v.x * inv, -v.x * v.y * inv, -v.x);
+    float3 b2 = float3(-v.x * v.y * inv, 1.0 - v.y * v.y * inv, -v.y);
+
+    float flipX = (WbParams1.w > 0.5) ? -1.0 : 1.0;
+    float2 nv = float2(dot(n, b1) * flipX, dot(n, b2));
+    float nvLenSq = dot(nv, nv);
+    if (nvLenSq > 0.99)
+    {
+        nv *= 0.995 * rsqrt(nvLenSq);
+    }
+    float nz = sqrt(saturate(1.0 - dot(nv, nv)));
+    float3 mn = float3(nv.x, nv.y, nz);
+
+    float preset = WbParams1.z;
+    if (preset >= 8.5 && WbParams2.z > 0.5)
+    {
+        float2 uv = nv * 0.495 + 0.5;
+        float3 mcSample = SrgbToLinearUnclamped(gWbMatCap.SampleLevel(gWbMatCapSampler, uv, 0).rgb);
+        float shMod = lerp(1.0 - WbParams2.y * 0.65, 1.0, shadowVis);
+        return mcSample * baseColor * shMod;
+    }
+
+    // Normal check preset (8) renders true camera-space sphere normals directly
+    if (preset >= 7.5 && preset < 8.5)
+    {
+        float3 enc = saturate(float3(mn.x, -mn.y, mn.z) * 0.5 + 0.5);
+        return SrgbToLinearUnclamped(enc);
+    }
+
+    // Off-center key light (+X right) so FlipMatCap visibly flips shading
+    float3 keyDir = normalize(float3(0.45, -0.55, 0.70));
+    float3 fillDir = normalize(float3(-0.65, -0.25, 0.40));
+    float3 H = normalize(keyDir + float3(0.0, 0.0, 1.0));
+    float ndlKey = saturate(dot(mn, keyDir));
+    float ndlFill = saturate(dot(mn, fillDir));
+    float ndh = saturate(dot(mn, H));
+    float rim = 1.0 - mn.z;
+    float upY = saturate(-mn.y * 0.5 + 0.5);
+
+    float3 mcLit = float3(0.5, 0.5, 0.5);
+    float3 mcTint = float3(1.0, 1.0, 1.0);
+    float3 mcSpec = float3(0.0, 0.0, 0.0);
+
+    if (preset < 0.5 || preset >= 8.5)
+    {
+        // Clay (0) + fallback when Custom has no texture
+        float3 skyAmb = lerp(float3(0.14, 0.13, 0.12), float3(0.26, 0.27, 0.30), upY);
+        mcLit = skyAmb + float3(0.86, 0.82, 0.77) * ndlKey + float3(0.24, 0.26, 0.32) * ndlFill;
+        mcSpec = float3(0.18, 0.18, 0.18) * pow(ndh, 24.0);
+    }
+    else if (preset < 1.5)
+    {
+        // BasicDark (1)
+        float3 skyAmb = lerp(float3(0.05, 0.05, 0.06), float3(0.12, 0.13, 0.15), upY);
+        mcLit = skyAmb + float3(0.45, 0.46, 0.48) * ndlKey + float3(0.16, 0.18, 0.22) * pow(rim, 2.2);
+        mcSpec = float3(0.32, 0.33, 0.35) * pow(ndh, 48.0);
+    }
+    else if (preset < 2.5)
+    {
+        // Ceramic (2)
+        float3 skyAmb = lerp(float3(0.16, 0.18, 0.21), float3(0.34, 0.38, 0.44), upY);
+        mcLit = skyAmb + float3(0.82, 0.83, 0.85) * ndlKey + float3(0.20, 0.24, 0.30) * ndlFill;
+        mcSpec = float3(0.75, 0.76, 0.78) * pow(ndh, 96.0) + float3(0.12, 0.14, 0.18) * pow(rim, 3.0);
+    }
+    else if (preset < 3.5)
+    {
+        // Pearl (3)
+        float3 pearlShift = lerp(float3(0.95, 0.88, 0.96), float3(0.82, 0.96, 1.00), saturate(rim * 1.4));
+        mcLit = float3(0.24, 0.22, 0.26) + float3(0.78, 0.76, 0.80) * pow(ndlKey, 0.75) + float3(0.26, 0.24, 0.30) * ndlFill;
+        mcTint = pearlShift;
+        mcSpec = float3(0.45, 0.44, 0.48) * pow(ndh, 42.0);
+    }
+    else if (preset < 4.5)
+    {
+        // Chrome (4)
+        float3 reflDir = reflect(float3(0.0, 0.0, -1.0), mn);
+        float reflUp = -reflDir.y;
+        float horizonMask = smoothstep(-0.18, 0.06, reflUp);
+        float3 groundCol = float3(0.07, 0.07, 0.08);
+        float3 skyCol = lerp(float3(0.55, 0.62, 0.74), float3(0.95, 0.98, 1.05), saturate(reflUp));
+        float3 envRefl = lerp(groundCol, skyCol, horizonMask);
+        float softbox = smoothstep(0.68, 0.92, dot(mn, keyDir));
+        float fres = 0.65 + 0.35 * pow(rim, 3.0);
+        mcLit = envRefl * fres + float3(0.85, 0.86, 0.90) * softbox;
+        mcSpec = float3(0.95, 0.95, 0.95) * pow(ndh, 128.0);
+    }
+    else if (preset < 5.5)
+    {
+        // RedWax (5)
+        float wrapKey = saturate((dot(mn, keyDir) + 0.32) / 1.32);
+        mcTint = float3(0.82, 0.14, 0.11);
+        mcLit = float3(0.20, 0.12, 0.12) + float3(0.92, 0.82, 0.78) * wrapKey + float3(0.25, 0.16, 0.14) * rim * rim;
+        mcSpec = float3(0.45, 0.36, 0.34) * pow(ndh, 44.0);
+    }
+    else if (preset < 6.5)
+    {
+        // Jade (6)
+        float wrapKey = saturate((dot(mn, keyDir) + 0.38) / 1.38);
+        mcTint = float3(0.14, 0.68, 0.36);
+        mcLit = float3(0.18, 0.24, 0.20) + float3(0.88, 0.94, 0.88) * wrapKey + float3(0.24, 0.36, 0.30) * pow(rim, 1.8);
+        mcSpec = float3(0.42, 0.48, 0.44) * pow(ndh, 64.0);
+    }
+    else
+    {
+        // Toon (7)
+        float band1 = smoothstep(0.15, 0.20, ndlKey);
+        float band2 = smoothstep(0.55, 0.60, ndlKey);
+        float shade = 0.28 + 0.36 * band1 + 0.42 * band2;
+        mcLit = float3(shade, shade, shade);
+        mcSpec = float3(0.55, 0.55, 0.55) * smoothstep(0.93, 0.95, ndh);
+    }
+
+    float shMod = lerp(1.0 - WbParams2.y * 0.70, 1.0, shadowVis);
+    return (baseColor * mcTint * mcLit + mcSpec * lerp(float3(1.0, 1.0, 1.0), mcTint, 0.35)) * shMod;
+}
+
+float3 EvaluateWorkbenchLighting(float3 albedoLinear, float3 worldNormal, float3 worldPos, float2 screenPos, float roughness, float metallic, bool allowShadow)
+{
+    float3 nCam = WorldToCamNormal(worldNormal);
+    float3 V_world = CameraWorldPosAndPageSize.xyz - worldPos;
+    float3 vCam = (dot(V_world, V_world) > 1e-6) ? WorldToCamNormal(V_world) : float3(0.0, 0.0, 1.0);
+    float3 baseColor = WbResolveBaseColor(albedoLinear, nCam);
+
+    float lightMode = WbParams0.y;
+    if (lightMode >= 1.5)
+    {
+        return baseColor;
+    }
+
+    float shadowVis = allowShadow ? WbComputePrimaryShadow(worldPos, worldNormal, screenPos) : 1.0;
+    if (lightMode >= 0.5)
+    {
+        return WbEvaluateMatCap(baseColor, nCam, vCam, shadowVis);
+    }
+
+    return WbEvaluateStudio(baseColor, nCam, vCam, roughness, metallic, shadowVis);
+}
+
 void CalcSimpleLgtPbrSplit(
     float3 albedoLinear,
     float3 normal,
@@ -765,6 +1273,14 @@ void CalcSimpleLgtPbrSplit(
     float3 n = normalize(normal);
     float m = saturate(metallic);
     float r = clamp(roughness >= 0.0 ? roughness : DefaultRoughness, 0.04, 1.0);
+    [branch]
+    if (WbParams0.x > 0.5)
+    {
+        outDiff = EvaluateWorkbenchLighting(albedoLinear, n, worldPos, float2(0.0, 0.0), r, m, false);
+        outSpec = float3(0.0, 0.0, 0.0);
+        outF = float3(0.0, 0.0, 0.0);
+        return;
+    }
     float cc = saturate(clearcoat);
 
     float3 keyDir = -normalize(float3(0.3, -0.5, -1.0));
@@ -865,6 +1381,20 @@ void CalcDynamicPbrPartsEx(
     float3 n = normalize(normal);
     float m = saturate(metallic);
     float r = clamp(roughness >= 0.0 ? roughness : DefaultRoughness, 0.04, 1.0);
+    bool wbActive = (WbParams0.x > 0.5);
+    bool wbSceneLights = wbActive && (WbParams0.y < 0.5) && (WbParams0.w >= 4.5) && (LightCount > 0);
+    [branch]
+    if (wbActive && !wbSceneLights)
+    {
+        outDiff = EvaluateWorkbenchLighting(albedoLinear, n, worldPos, screenPos, r, m, true);
+        outSpec = float3(0.0, 0.0, 0.0);
+        outF = float3(0.0, 0.0, 0.0);
+        return;
+    }
+    if (wbSceneLights)
+    {
+        albedoLinear = WbResolveBaseColor(albedoLinear, WorldToCamNormal(n));
+    }
     float cc = saturate(clearcoat);
 
     float3 V = normalize(CameraWorldPosAndPageSize.xyz - worldPos);
@@ -875,7 +1405,11 @@ void CalcDynamicPbrPartsEx(
     outSpec = float3(0.0, 0.0, 0.0);
     outF = float3(0.0, 0.0, 0.0);
 
-    if (EnablePbr >= 0.5)
+    if (wbSceneLights)
+    {
+        outDiff += albedoLinear * hemi * max(AmbientIntensity, 0.15);
+    }
+    else if (EnablePbr >= 0.5)
     {
         float ndv = max(dot(n, V), 0.001);
         float3 R = reflect(-V, n);
@@ -884,12 +1418,13 @@ void CalcDynamicPbrPartsEx(
         float3 kD = (1.0 - kS) * (1.0 - m);
         float matteSpecFade = lerp(1.0 - smoothstep(0.75, 1.0, r) * 0.92, 1.0, m);
 
+        float ambNorm = saturate(AmbientIntensity / 0.30);
         float envReflScale = (EnvParams.z > 0.5) ? max(EnvParams.y, 0.0) : 1.0;
         float baseSpecIbl = ((CamBasisX.w > 0.5)
             ? IblIntensity
-            : (IblIntensity * lerp(max(AmbientIntensity, 0.2), 0.72, m))) * envReflScale;
+            : (IblIntensity * ambNorm * lerp(0.30, 0.72, m))) * envReflScale;
         float specIblScale = (glassEnvMode > 0.5)
-            ? ((CamBasisX.w > 0.5) ? 1.0 : max(IblIntensity, 0.75))
+            ? (((CamBasisX.w > 0.5) ? IblIntensity : (IblIntensity * ambNorm)) * envReflScale)
             : baseSpecIbl;
         float3 envDiff = kD * albedoLinear * hemi * AmbientIntensity;
         float3 envSpec = EvaluateEnv(R, r) * EnvBRDFApprox(F0, r, ndv) * specIblScale * matteSpecFade;
@@ -969,8 +1504,12 @@ void CalcDynamicPbrPartsEx(
             float falloff = saturate(1.0 - dist / max(range, 0.001));
             attenuation = falloff * falloff;
 
+            float cosInner = gLights[i].SpotAndAreaParams.x;
+            float cosOuter = gLights[i].SpotAndAreaParams.y;
             float emitCos = saturate(dot(-L, forward));
-            attenuation *= lerp(0.25, 1.0, emitCos);
+            if (emitCos <= cosOuter) continue;
+            float spreadFade = saturate((emitCos - cosOuter) / max(cosInner - cosOuter, 0.001));
+            attenuation *= emitCos * spreadFade;
 
             // Karis Representative Point Specular on Area Light plane
             float3 Rray = reflect(-V, n);
@@ -1019,13 +1558,26 @@ void CalcDynamicPbrPartsEx(
 
         if (attenuation <= 0.0001) continue;
         float ndl = saturate(dot(n, L));
-        if (ndl <= 0.0001 && (EnablePbr < 0.5 || lightType <= 2.5)) continue;
+        if (ndl <= 0.0001 && (EnablePbr < 0.5 || lightType <= 2.5 || saturate(dot(n, L_spec)) <= 0.0001)) continue;
 
         float shadowNdl = max(ndl, 0.001);
-        float lightShadow = GetLightShadowFactor(i, worldPos, n, shadowNdl, screenPos);
+        float lightShadow = (!wbSceneLights || WbParams2.x > 0.5)
+            ? GetLightShadowFactor(i, worldPos, n, shadowNdl, screenPos)
+            : 1.0;
         float3 lightRad = lightColor * intensity * attenuation * lightShadow;
 
-        if (EnablePbr >= 0.5)
+        if (wbSceneLights)
+        {
+            outDiff += albedoLinear * lightRad * ndl;
+            if (WbParams1.y > 0.5)
+            {
+                float rEff = clamp(r, 0.12, 0.95);
+                float3 H = normalize(V + L);
+                float specScalar = pow(saturate(dot(n, H)), lerp(96.0, 12.0, rEff)) * lerp(0.40, 0.06, rEff) * saturate(ndl * 4.0);
+                outSpec += lightRad * lerp(float3(1.0, 1.0, 1.0), albedoLinear, m * 0.75) * specScalar;
+            }
+        }
+        else if (EnablePbr >= 0.5)
         {
             float rSpec = lightType > 2.5 ? clamp(r + 0.08 * (1.0 - specEnergyScale), 0.06, 1.0) : r;
             float3 bDiff, bSpec;
@@ -1495,10 +2047,11 @@ void CalcDynamicPbrPartsExtended(
         float3 kD = (1.0 - saturate(kS)) * (1.0 - m);
         float matteSpecFade = (ext.IsDiffuseOnly > 0.5) ? 0.0 : lerp(1.0 - smoothstep(0.75, 1.0, r) * 0.92, 1.0, m);
 
+        float ambNorm = saturate(AmbientIntensity / 0.30);
         float envReflScale = (EnvParams.z > 0.5) ? max(EnvParams.y, 0.0) : 1.0;
         float specIblScale = ((CamBasisX.w > 0.5)
             ? IblIntensity
-            : (IblIntensity * lerp(max(AmbientIntensity, 0.2), 0.72, m))) * envReflScale;
+            : (IblIntensity * ambNorm * lerp(0.30, 0.72, m))) * envReflScale;
         float3 envDiff = kD * albedoLinear * hemi * AmbientIntensity;
 
         if (ext.SubsurfaceWeight > 0.001)
@@ -1515,7 +2068,7 @@ void CalcDynamicPbrPartsExtended(
         if (ext.SheenWeight > 0.001 && ext.IsDiffuseOnly < 0.5)
         {
             float sheenRim = pow(1.0 - ndv, lerp(5.0, 1.8, clamp(ext.SheenRoughness, 0.05, 1.0)));
-            envDiff += ext.SheenTintLinear * saturate(ext.SheenWeight) * sheenRim * hemi * max(AmbientIntensity, 0.25) * 0.8;
+            envDiff += ext.SheenTintLinear * saturate(ext.SheenWeight) * sheenRim * hemi * AmbientIntensity * 0.8;
         }
 
         if (ext.CoatWeight > 0.001 && ext.IsDiffuseOnly < 0.5)
@@ -1596,8 +2149,12 @@ void CalcDynamicPbrPartsExtended(
             float falloff = saturate(1.0 - dist / max(range, 0.001));
             attenuation = falloff * falloff;
 
+            float cosInner = gLights[i].SpotAndAreaParams.x;
+            float cosOuter = gLights[i].SpotAndAreaParams.y;
             float emitCos = saturate(dot(-L, forward));
-            attenuation *= lerp(0.25, 1.0, emitCos);
+            if (emitCos <= cosOuter) continue;
+            float spreadFade = saturate((emitCos - cosOuter) / max(cosInner - cosOuter, 0.001));
+            attenuation *= emitCos * spreadFade;
 
             float3 Rray = reflect(-V, n);
             float denom = dot(Rray, forward);
@@ -1645,7 +2202,7 @@ void CalcDynamicPbrPartsExtended(
 
         if (attenuation <= 0.0001) continue;
         float ndl = saturate(dot(n, L));
-        if (ndl <= 0.0001 && ext.SubsurfaceWeight <= 0.001 && (EnablePbr < 0.5 || lightType <= 2.5)) continue;
+        if (ndl <= 0.0001 && ext.SubsurfaceWeight <= 0.001 && (EnablePbr < 0.5 || lightType <= 2.5 || saturate(dot(n, L_spec)) <= 0.0001)) continue;
 
         float shadowNdl = max(ndl, 0.001);
         float lightShadow = GetLightShadowFactor(i, worldPos, n, shadowNdl, screenPos);

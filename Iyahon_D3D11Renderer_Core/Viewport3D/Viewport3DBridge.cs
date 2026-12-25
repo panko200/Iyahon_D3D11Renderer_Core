@@ -80,6 +80,9 @@ internal sealed class ViewportModelSpec
     public string FilePath { get; init; } = string.Empty;
     public Vector3 BoundsMin { get; init; }
     public Vector3 BoundsMax { get; init; }
+    public bool HasRefBounds { get; init; }
+    public Vector3 RefBoundsMin { get; init; }
+    public Vector3 RefBoundsMax { get; init; }
     public Vector3 ModelCenter { get; init; }
     public float ModelScale { get; init; } = 1f;
     public bool NormalizeSize { get; init; } = true;
@@ -95,9 +98,15 @@ internal sealed class ViewportModelSpec
     public bool CullBackface { get; init; } = false;
     public string EmbeddedMeshData { get; init; } = string.Empty;
     public string ModifierStackData { get; init; } = string.Empty;
+    public string StaticModifierStackData { get; init; } = string.Empty;
+    public string AnimatedModifierStackData { get; init; } = string.Empty;
+    public string ParentAnimatedModifierStackData { get; init; } = string.Empty;
     public string ProceduralCacheKey { get; init; } = string.Empty;
     public Func<Modeling.EditableMesh>? ProceduralMeshFactory { get; init; }
     public Model3D.Noise3DParameters Noise3D { get; init; }
+    public string CustomShapeKeysData { get; init; } = string.Empty;
+    public string CustomRigData { get; init; } = string.Empty;
+    public IReadOnlyList<(string Name, float Weight)> ShapeKeyWeights { get; init; } = Array.Empty<(string, float)>();
 
     public ObjModelData AttachToCachedModel(Model3D.CachedGpuModel cached)
     {
@@ -126,13 +135,32 @@ internal sealed class ViewportModelSpec
     public static ViewportModelSpec FromObjModelData(string filePath, ObjModelData data)
         => FromObjModelDataWithMesh(filePath, data, string.Empty);
 
-    public static ViewportModelSpec FromObjModelDataWithMesh(string filePath, ObjModelData data, string embeddedMeshData) => new()
+    public static ViewportModelSpec FromObjModelDataWithMesh(
+        string filePath,
+        ObjModelData data,
+        string embeddedMeshData,
+        string? modifierStackDataOverride = null,
+        string? staticModifierStackData = null,
+        string? animatedModifierStackData = null,
+        string? parentAnimatedModifierStackData = null,
+        string? customShapeKeysData = null,
+        IReadOnlyList<(string Name, float Weight)>? shapeKeyWeights = null,
+        string? customRigData = null) => new()
     {
         FilePath = filePath,
         EmbeddedMeshData = embeddedMeshData ?? string.Empty,
-        ModifierStackData = data.ModifierStackData ?? string.Empty,
+        ModifierStackData = modifierStackDataOverride ?? data.ModifierStackData ?? string.Empty,
+        StaticModifierStackData = staticModifierStackData ?? data.ModifierStackData ?? string.Empty,
+        AnimatedModifierStackData = animatedModifierStackData ?? string.Empty,
+        ParentAnimatedModifierStackData = parentAnimatedModifierStackData ?? string.Empty,
+        CustomShapeKeysData = customShapeKeysData ?? string.Empty,
+        CustomRigData = customRigData ?? string.Empty,
+        ShapeKeyWeights = shapeKeyWeights ?? Array.Empty<(string, float)>(),
         BoundsMin = data.BoundsMin,
         BoundsMax = data.BoundsMax,
+        HasRefBounds = data.HasRefBounds,
+        RefBoundsMin = data.RefBoundsMin,
+        RefBoundsMax = data.RefBoundsMax,
         ModelCenter = data.ModelCenter,
         ModelScale = data.ModelScale,
         NormalizeSize = data.NormalizeSize,
@@ -150,6 +178,220 @@ internal sealed class ViewportModelSpec
         ProceduralMeshFactory = data.ProceduralMeshFactory,
         Noise3D = data.Noise3D,
     };
+
+    public static D3DEffect.Effects.CenterPoint3DParameters ResolveLiveCenterPoint3D(ViewportItemEntry entry)
+    {
+        try
+        {
+            if (entry.Item.GetType().Name != "GroupItem" && entry.Item.VideoEffects != null)
+            {
+                bool foundDirectType = false;
+                for (int i = 0; i < entry.Item.VideoEffects.Count; i++)
+                {
+                    if (entry.Item.VideoEffects[i] is D3DEffect.Effects.D3DCenterPointVideoEffect cp)
+                    {
+                        foundDirectType = true;
+                        if (cp.IsEnabled)
+                            return cp.Evaluate(entry.ItemFrame, entry.ItemLength, entry.Fps, entry.UsesBlenderAxis);
+                    }
+                }
+                if (foundDirectType)
+                    return default;
+            }
+        }
+        catch { }
+        return entry.CenterPoint3D;
+    }
+
+    public static string ResolveLiveCustomShapeKeysData(ViewportItemEntry entry)
+    {
+        if (entry.Item is ShapeItem si && si.ShapeParameter is Model3D.ID3DModelTransformParameter lp)
+            return lp.CustomShapeKeysData ?? string.Empty;
+        return entry.ModelSpec?.CustomShapeKeysData ?? string.Empty;
+    }
+
+    public static string ResolveLiveCustomRigData(ViewportItemEntry entry)
+    {
+        if (entry.Item is ShapeItem si && si.ShapeParameter is Model3D.ID3DModelTransformParameter lp)
+            return lp.CustomRigData ?? string.Empty;
+        return entry.ModelSpec?.CustomRigData ?? string.Empty;
+    }
+
+    public static string ResolveLivePartVisibilityData(ViewportItemEntry entry)
+    {
+        if (entry.Item is ShapeItem si && si.ShapeParameter is Model3D.ID3DModelTransformParameter lp)
+            return lp.PartVisibilityData ?? string.Empty;
+        return string.Empty;
+    }
+
+    public static IReadOnlyList<(string Name, float Weight)> ResolveLiveShapeKeyWeights(ViewportItemEntry entry)
+    {
+        if (entry.Item is ShapeItem si && si.ShapeParameter is Model3D.ID3DModelTransformParameter lp)
+            return lp.EvaluateShapeKeyWeights(entry.ItemFrame, entry.ItemLength, entry.Fps);
+        return entry.ModelSpec?.ShapeKeyWeights ?? Array.Empty<(string, float)>();
+    }
+
+    public static void ResolveLiveRigState(
+        ViewportItemEntry entry,
+        Model3D.Rigging.SkeletonData? skeleton,
+        Model3D.ShapeKeys.ShapeKeyData[]? availableKeys,
+        out Dictionary<string, Model3D.Rigging.BoneLocalTransform>? bonePose,
+        out float rigWeight,
+        out List<(string Name, float Weight)>? mergedShapeWeights,
+        IReadOnlyDictionary<string, Model3D.Rigging.BoneLocalTransform>? liveBoneOverrides = null)
+    {
+        if (entry.Item is ShapeItem si && si.ShapeParameter is Model3D.ID3DModelTransformParameter mp)
+        {
+            bool? prevBl = BlenderAxisContext.PushScope(entry.UsesBlenderAxis, isMainTimeline: false);
+            try
+            {
+                mp.EvaluateRigStateWithLiveOverrides(
+                    entry.ItemFrame, entry.ItemLength, entry.Fps, skeleton, availableKeys,
+                    liveBoneOverrides, out bonePose, out rigWeight, out mergedShapeWeights);
+            }
+            finally
+            {
+                BlenderAxisContext.PopScope(prevBl);
+            }
+            return;
+        }
+        bonePose = null;
+        rigWeight = 1f;
+        var sk = entry.ModelSpec?.ShapeKeyWeights;
+        mergedShapeWeights = sk is { Count: > 0 } ? new List<(string, float)>(sk) : null;
+    }
+
+    public static string ResolveLiveModifierStackData(ViewportItemEntry entry)
+    {
+        var sp = entry.ModelSpec;
+        string liveStatic = entry.Item is ShapeItem si && si.ShapeParameter is Model3D.ID3DModelTransformParameter lp
+            ? (lp.ModifierStackData ?? string.Empty)
+            : (sp?.StaticModifierStackData ?? sp?.ModifierStackData ?? string.Empty);
+
+        string liveDirect = ResolveLiveDirectAnimatedModifiersJson(entry, requireModifierEffect: false);
+        string parentAnim = sp?.ParentAnimatedModifierStackData ?? string.Empty;
+        string liveAnim;
+        if (!string.IsNullOrEmpty(liveDirect) || !string.IsNullOrEmpty(parentAnim))
+            liveAnim = Modifiers.MeshModifierStack.MergeSerialized(liveDirect, parentAnim);
+        else
+            liveAnim = sp?.AnimatedModifierStackData ?? string.Empty;
+
+        string merged;
+        if (string.IsNullOrWhiteSpace(liveAnim))
+            merged = liveStatic;
+        else if (sp != null &&
+                 string.Equals(liveStatic, sp.StaticModifierStackData, StringComparison.Ordinal) &&
+                 string.Equals(liveAnim, sp.AnimatedModifierStackData, StringComparison.Ordinal))
+            merged = sp.ModifierStackData;
+        else
+            merged = Modifiers.MeshModifierStack.MergeSerialized(liveStatic, liveAnim);
+
+        var liveCp = ResolveLiveCenterPoint3D(entry);
+        if (liveCp.Enabled && sp != null && !string.IsNullOrEmpty(merged))
+        {
+            var dummy = new ObjModelData
+            {
+                VertexBuffer = null!,
+                IndexBuffer = null!,
+                Parts = Array.Empty<ObjPartRenderInfo>(),
+                BoundsMin = sp.BoundsMin,
+                BoundsMax = sp.BoundsMax,
+                HasRefBounds = sp.HasRefBounds,
+                RefBoundsMin = sp.RefBoundsMin,
+                RefBoundsMax = sp.RefBoundsMax,
+                ModelCenter = sp.ModelCenter,
+                ModelScale = sp.ModelScale,
+                NormalizeSize = sp.NormalizeSize,
+                GroundToOrigin = sp.GroundToOrigin,
+                UnitScale = sp.UnitScale,
+                LocalScale = sp.LocalScale,
+                LocalRotationDeg = sp.LocalRotationDeg,
+            };
+            Vector3 mirrorOrigin = DepthSortRenderer.ComputeObjMirrorOrigin(dummy, in liveCp, entry.UsesBlenderAxis);
+            merged = Modifiers.MeshModifierStack.WithMirrorOrigin(merged, mirrorOrigin);
+        }
+
+        return merged;
+    }
+
+    public static string ResolveLiveDirectAnimatedModifiersJson(ViewportItemEntry entry, bool requireModifierEffect)
+    {
+        try
+        {
+            if (entry.Item.GetType().Name == "GroupItem") return string.Empty;
+            var videoEffects = entry.Item.VideoEffects;
+            if (videoEffects == null || videoEffects.Count == 0) return string.Empty;
+
+            if (requireModifierEffect)
+            {
+                bool hasMod = false;
+                for (int i = 0; i < videoEffects.Count; i++)
+                {
+                    if (videoEffects[i] is D3DEffect.Effects.D3DModifierVideoEffect me && me.IsEnabled)
+                    {
+                        for (int mi = 0; mi < me.Modifiers.Count; mi++)
+                        {
+                            if (me.Modifiers[mi] is { IsEnabled: true })
+                            {
+                                hasMod = true;
+                                break;
+                            }
+                        }
+                        if (hasMod) break;
+                    }
+                }
+                if (!hasMod) return string.Empty;
+            }
+
+            var animated = new List<Modifiers.MeshModifierItem>();
+            for (int i = 0; i < videoEffects.Count; i++)
+            {
+                if (videoEffects[i] is D3DEffect.Effects.D3DModifierVideoEffect me && me.IsEnabled)
+                    me.AppendEvaluatedModifiers(animated, entry.ItemFrame, entry.ItemLength, entry.Fps, entry.UsesBlenderAxis);
+                else if (videoEffects[i] is D3DEffect.Effects.D3DMeshDeformVideoEffect md && md.IsEnabled)
+                    md.AppendEvaluatedModifier(animated, entry.ItemFrame, entry.ItemLength, entry.Fps);
+            }
+            if (animated.Count == 0) return string.Empty;
+
+            var stack = new Modifiers.MeshModifierStack();
+            for (int i = 0; i < animated.Count; i++)
+            {
+                var m = animated[i];
+                m.Id = Math.Max(1, stack.NextId++);
+                stack.Items.Add(m);
+            }
+            return stack.Serialize();
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    public static D3DEffect.MeshDeform.Lattice3DData? ResolveLiveLattice(ViewportItemEntry entry)
+    {
+        try
+        {
+            if (entry.Item.GetType().Name != "GroupItem" && entry.Item.VideoEffects != null)
+            {
+                for (int i = 0; i < entry.Item.VideoEffects.Count; i++)
+                {
+                    if (entry.Item.VideoEffects[i] is D3DEffect.Effects.D3DMeshDeformVideoEffect md && md.IsEnabled)
+                        return md.EvaluateLattice(entry.ItemFrame, entry.ItemLength, entry.Fps);
+                }
+            }
+        }
+        catch { }
+        return entry.Lattice;
+    }
+
+    public static string ResolveLiveEffectModifierJson(ViewportItemEntry entry)
+    {
+        string liveDirect = ResolveLiveDirectAnimatedModifiersJson(entry, requireModifierEffect: true);
+        if (!string.IsNullOrEmpty(liveDirect))
+            return Modifiers.MeshModifierStack.MergeSerialized(liveDirect, entry.ParentAnimatedModifierStackData);
+        return entry.AnimatedModifierStackData ?? string.Empty;
+    }
 }
 
 internal sealed class ViewportItemEntry
@@ -172,10 +414,14 @@ internal sealed class ViewportItemEntry
     public ViewportModelSpec? ModelSpec { get; init; }
     public MaterialOverrideParameters Material { get; init; }
     public D3DEffect.Effects.OutlineParameters Outline { get; set; }
+    public D3DEffect.Effects.CenterPoint3DParameters CenterPoint3D { get; init; }
+    public D3DEffect.MeshDeform.Lattice3DData? Lattice { get; init; }
     public List<DrawDescription>? RandomInstanceDrawDescs { get; set; }
 
     public string? D3DEffectId { get; init; }
     public ID3DVideoEffect? D3DVideoEffect { get; init; }
+    public string? AnimatedModifierStackData { get; init; }
+    public string ParentAnimatedModifierStackData { get; init; } = string.Empty;
 
     public LightData? Light { get; init; }
     public ViewportSharedTexture? SharedTexture { get; init; }
@@ -188,6 +434,7 @@ internal sealed class ViewportItemEntry
     public Vector3 CapturedRotateEffectDeg { get; init; }
     public bool HasCapturedRotateEffect { get; init; }
     public bool HasCapturedAnimBaseline { get; init; }
+    public bool DisableLighting { get; init; }
 }
 
 internal sealed class ViewportSceneSnapshot
@@ -200,6 +447,7 @@ internal sealed class ViewportSceneSnapshot
     public int Fps { get; init; } = 60;
     public long CurrentFrame { get; init; }
     public Matrix4x4 SceneCameraMatrix { get; init; } = Matrix4x4.Identity;
+    public float ScenePerspectiveDistance { get; init; } = 1000f;
     public EnvironmentParameters Environment { get; init; }
     public List<ViewportItemEntry> Items { get; } = new();
     public List<LightData> Lights { get; } = new();

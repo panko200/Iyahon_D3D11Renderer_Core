@@ -48,7 +48,7 @@ public class D3DCameraPathVideoEffect : VideoEffectBase
     [AnimationSlider("F1", "", 0, 10)]
     public Animation CurveRoundness { get; } = new Animation(5, 0, 10);
 
-    [Display(GroupName = "軌道", Name = "角度の飛び出し許容", Description = "補間時に角度や視野角が設定点の値を超えてよい角度（度）です。", Order = 120)]
+    [Display(GroupName = "軌道", Name = "角飛び出し許容", Description = "補間時に角度や視野角が設定点の値を超えてよい角度（度）です。", Order = 120)]
     [AnimationSlider("F1", "°", 0, 180)]
     public Animation AngleOvershoot { get; } = new Animation(180, 0, 100000);
 

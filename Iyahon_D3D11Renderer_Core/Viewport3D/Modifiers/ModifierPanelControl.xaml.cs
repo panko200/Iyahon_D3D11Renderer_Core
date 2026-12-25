@@ -113,8 +113,12 @@ public partial class ModifierPanelControl : UserControl
 
         menu.Items.Add(new Separator { Style = (Style)FindResource("ModDarkMenuSeparator") });
         AddCatHeader("変形 (Deform)");
+        AddItem("シンプル変形 (Twist / Bend / Taper / Stretch)", MeshModifierType.SimpleDeform);
         AddItem("シュリンクラップ (Shrinkwrap)", MeshModifierType.Shrinkwrap);
         AddItem("ディスプレイス (Displace)", MeshModifierType.Displace);
+        menu.Items.Add(new Separator { Style = (Style)FindResource("ModDarkMenuSeparator") });
+        AddCatHeader("ノード (Nodes)");
+        AddItem("ジオメトリノード (Geometry Nodes)", MeshModifierType.GeometryNodes);
         return menu;
     }
 
@@ -465,6 +469,63 @@ public partial class ModifierPanelControl : UserControl
                 AddSingleCheck(body, "境界の角を維持", mod.SubdivKeepCorners, mod.Id, (m, v) => m.SubdivKeepCorners = v);
                 break;
 
+            case MeshModifierType.SimpleDeform:
+                AddEnumCombo(body, "変形モード", mod.SimpleDeformMode, new[]
+                {
+                    (SimpleDeformModeKind.Twist, "ツイスト (Twist)"),
+                    (SimpleDeformModeKind.Bend, "ベンド (Bend)"),
+                    (SimpleDeformModeKind.Taper, "テーパー (Taper)"),
+                    (SimpleDeformModeKind.Stretch, "ストレッチ (Stretch)"),
+                }, mod.Id, (m, v) => m.SimpleDeformMode = v, rebuild: true);
+
+                AddEnumCombo(body, "基準軸", mod.SimpleDeformAxis, bl
+                    ? new[]
+                    {
+                        (SimpleDeformAxisKind.X, "X 軸"),
+                        (SimpleDeformAxisKind.Z, "Y 軸"),
+                        (SimpleDeformAxisKind.Y, "Z 軸"),
+                    }
+                    : new[]
+                    {
+                        (SimpleDeformAxisKind.X, "X 軸"),
+                        (SimpleDeformAxisKind.Y, "Y 軸"),
+                        (SimpleDeformAxisKind.Z, "Z 軸"),
+                    }, mod.Id, (m, v) => m.SimpleDeformAxis = v, rebuild: false);
+
+                if (mod.SimpleDeformMode is SimpleDeformModeKind.Twist or SimpleDeformModeKind.Bend)
+                {
+                    AddFloatSlider(body, "角度 (°)", mod.SimpleDeformAngleDeg, -360.0, 360.0, "0.0", mod.Id, "sdA",
+                        (m, v) => m.SimpleDeformAngleDeg = v, hardMin: -3600.0, hardMax: 3600.0);
+                }
+                else
+                {
+                    AddFloatSlider(body, "係数", mod.SimpleDeformFactor, -2.0, 2.0, "0.000", mod.Id, "sdF",
+                        (m, v) => m.SimpleDeformFactor = v, hardMin: -10.0, hardMax: 10.0);
+                }
+
+                AddFloatSlider(body, "範囲 最小", mod.SimpleDeformLimitMin, 0.0, 1.0, "0.00", mod.Id, "sdL0",
+                    (m, v) => m.SimpleDeformLimitMin = Math.Clamp(v, 0f, 1f), hardMin: 0.0, hardMax: 1.0);
+                AddFloatSlider(body, "範囲 最大", mod.SimpleDeformLimitMax, 0.0, 1.0, "0.00", mod.Id, "sdL1",
+                    (m, v) => m.SimpleDeformLimitMax = Math.Clamp(v, 0f, 1f), hardMin: 0.0, hardMax: 1.0);
+
+                if (mod.SimpleDeformMode != SimpleDeformModeKind.Bend)
+                {
+                    AddCheckRow(body, "ロック軸", bl
+                        ? new[]
+                        {
+                            ("X", mod.SimpleDeformLockX, (Action<MeshModifierItem, bool>)((m, v) => m.SimpleDeformLockX = v)),
+                            ("Y", mod.SimpleDeformLockZ, (Action<MeshModifierItem, bool>)((m, v) => m.SimpleDeformLockZ = v)),
+                            ("Z", mod.SimpleDeformLockY, (Action<MeshModifierItem, bool>)((m, v) => m.SimpleDeformLockY = v)),
+                        }
+                        : new[]
+                        {
+                            ("X", mod.SimpleDeformLockX, (Action<MeshModifierItem, bool>)((m, v) => m.SimpleDeformLockX = v)),
+                            ("Y", mod.SimpleDeformLockY, (Action<MeshModifierItem, bool>)((m, v) => m.SimpleDeformLockY = v)),
+                            ("Z", mod.SimpleDeformLockZ, (Action<MeshModifierItem, bool>)((m, v) => m.SimpleDeformLockZ = v)),
+                        }, mod.Id, rebuildOnToggle: false);
+                }
+                break;
+
             case MeshModifierType.Displace:
                 AddEnumCombo(body, "模様/画像", mod.DisplaceTexture, new[]
                 {
@@ -512,6 +573,36 @@ public partial class ModifierPanelControl : UserControl
                 AddFloatSlider(body, "位置 Z", bl ? mod.DisplaceOffsetY : mod.DisplaceOffsetZ, -5.0, 5.0, "0.00", mod.Id, "dpOz",
                     (m, v) => { if (bl) m.DisplaceOffsetY = v; else m.DisplaceOffsetZ = v; }, hardMin: -100000.0, hardMax: 100000.0);
                 break;
+
+            case MeshModifierType.GeometryNodes:
+            {
+                GeometryNodes.GeometryNodeGraph.TryDeserialize(mod.GeometryNodesJson, out var gnGraph);
+                body.Children.Add(new TextBlock
+                {
+                    Text = $"ノード数: {gnGraph.Nodes.Count} / リンク数: {gnGraph.Links.Count}",
+                    Foreground = new SolidColorBrush(Color.FromRgb(156, 165, 180)),
+                    FontSize = 10,
+                    Margin = new Thickness(0, 0, 0, 5)
+                });
+                var openBtn = new Button
+                {
+                    Style = (Style)FindResource("ModSmallBtn"),
+                    Content = "ジオメトリノードタブで編集",
+                    Height = 24,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    Background = new SolidColorBrush(Color.FromRgb(30, 74, 110)),
+                    BorderBrush = new SolidColorBrush(Color.FromRgb(56, 189, 248)),
+                    Foreground = Brushes.White,
+                    FontSize = 10.5,
+                };
+                openBtn.Click += (_, _) =>
+                {
+                    if (_vm != null)
+                        _vm.ActiveWorkspaceTab = ViewportWorkspaceTab.GeometryNodes;
+                };
+                body.Children.Add(openBtn);
+                break;
+            }
         }
     }
 

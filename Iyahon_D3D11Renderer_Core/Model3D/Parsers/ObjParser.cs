@@ -46,15 +46,16 @@ internal static class ObjParser
 
         var vertices = new List<ModelVertex>(4096);
         var vertexDedup = new Dictionary<(int v, int vt, int vn), uint>(4096);
-        var matBuckets = new Dictionary<string, List<uint>>(StringComparer.Ordinal);
-        var matOrder = new List<string>();
+        var matBuckets = new Dictionary<(string Group, string Mat), List<uint>>();
+        var matOrder = new List<(string Group, string Mat)>();
         var materials = new Dictionary<string, MtlEntry>(StringComparer.Ordinal);
         var loadedMtls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         bool hasLibrary = false;
         bool triedSibling = false;
+        string currentGroup = string.Empty;
         string currentMat = string.Empty;
-        List<uint> currentBucket = GetOrCreateBucket(matBuckets, matOrder, currentMat);
+        List<uint> currentBucket = GetOrCreateBucket(matBuckets, matOrder, currentGroup, currentMat);
 
         Span<int> faceV = stackalloc int[64];
         Span<int> faceVt = stackalloc int[64];
@@ -185,6 +186,16 @@ internal static class ObjParser
                             }
                         }
                     }
+                    else if ((c0 == (byte)'o' || c0 == (byte)'g') && line.Length > 1 && IsSpace(line[1]))
+                    {
+                        var rest = TrimAscii(line.Slice(2));
+                        string grpName = ModelLoadHelper.DetectTextEncoding(rest).GetString(rest);
+                        if (!string.Equals(grpName, currentGroup, StringComparison.Ordinal))
+                        {
+                            currentGroup = grpName;
+                            currentBucket = GetOrCreateBucket(matBuckets, matOrder, currentGroup, currentMat);
+                        }
+                    }
                     else if (c0 == (byte)'u' && StartsWithKeyword(line, "usemtl"u8))
                     {
                         var rest = TrimAscii(line.Slice(6));
@@ -203,7 +214,7 @@ internal static class ObjParser
                         if (!string.Equals(matName, currentMat, StringComparison.Ordinal))
                         {
                             currentMat = matName;
-                            currentBucket = GetOrCreateBucket(matBuckets, matOrder, currentMat);
+                            currentBucket = GetOrCreateBucket(matBuckets, matOrder, currentGroup, currentMat);
                         }
                     }
                     else if (c0 == (byte)'m' && StartsWithKeyword(line, "mtllib"u8))
@@ -248,8 +259,10 @@ internal static class ObjParser
         int offset = 0;
         for (int i = 0; i < matOrder.Count; i++)
         {
-            string matName = matOrder[i];
-            var bucket = matBuckets[matName];
+            var key = matOrder[i];
+            string groupName = key.Group;
+            string matName = key.Mat;
+            var bucket = matBuckets[key];
             if (bucket.Count == 0) continue;
 
             bucket.CopyTo(idxArr, offset);
@@ -271,6 +284,7 @@ internal static class ObjParser
             parts.Add(new ParsedModelPart
             {
                 Name = matName,
+                GroupName = groupName,
                 IndexOffset = offset,
                 IndexCount = bucket.Count,
                 BaseColor = baseCol,
@@ -308,15 +322,17 @@ internal static class ObjParser
     }
 
     private static List<uint> GetOrCreateBucket(
-        Dictionary<string, List<uint>> buckets,
-        List<string> order,
-        string name)
+        Dictionary<(string Group, string Mat), List<uint>> buckets,
+        List<(string Group, string Mat)> order,
+        string group,
+        string mat)
     {
-        if (!buckets.TryGetValue(name, out var list))
+        var key = (group, mat);
+        if (!buckets.TryGetValue(key, out var list))
         {
             list = new List<uint>(256);
-            buckets[name] = list;
-            order.Add(name);
+            buckets[key] = list;
+            order.Add(key);
         }
         return list;
     }

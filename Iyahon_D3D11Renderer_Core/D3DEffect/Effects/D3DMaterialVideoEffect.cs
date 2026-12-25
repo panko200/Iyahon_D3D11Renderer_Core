@@ -43,6 +43,18 @@ public enum D3DMaterialPreset
 
     [Display(Name = "ガラス（屈折・フレネル）")]
     Glass = 8,
+
+    [Display(Name = "シャドウキャッチャー（影のみ合成・Cycles）")]
+    ShadowCatcher = 9,
+
+    [Display(Name = "サブサーフェス（肌・ワックス・葉）")]
+    SubsurfaceSkin = 10,
+
+    [Display(Name = "ベルベット（布・シーン光沢）")]
+    Velvet = 11,
+
+    [Display(Name = "異方性ブラシメタル（金属ヘアライン）")]
+    BrushedAnisoMetal = 12,
 }
 
 /// <summary>
@@ -63,12 +75,12 @@ public class D3DMaterialVideoEffect : VideoEffectBase
     }
     private D3DMaterialPreset preset = D3DMaterialPreset.Custom;
 
-    [Display(GroupName = "PBR質感", Name = "金属度 (Metallic)", Description = "0で非金属（プラスチック・紙・木材等）、1で純金属になります。")]
+    [Display(GroupName = "PBR質感", Name = "金属度", Description = "0で非金属（プラスチック・紙・木材等）、1で純金属になります。")]
     [AnimationSlider("F2", "", 0, 1)]
     [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
     public Animation Metallic { get; } = new Animation(0.0, 0.0, 1.0);
 
-    [Display(GroupName = "PBR質感", Name = "粗さ (Roughness)", Description = "0.04で鏡面のようなツルツル感、1.0で完全に拡散するマットな質感になります。")]
+    [Display(GroupName = "PBR質感", Name = "粗さ", Description = "0.04で鏡面のようなツルツル感、1.0で完全に拡散するマットな質感になります。")]
     [AnimationSlider("F2", "", 0.04, 1)]
     [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
     public Animation Roughness { get; } = new Animation(0.35, 0.04, 1.0);
@@ -78,17 +90,56 @@ public class D3DMaterialVideoEffect : VideoEffectBase
     [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
     public Animation Clearcoat { get; } = new Animation(0.0, 0.0, 1.0);
 
-    [Display(GroupName = "PBR質感", Name = "透過屈折 (Transmission)", Description = "0で不透明、1でガラスや水のような透過・屈折表現になります（3Dモデル・ガラス向け）。")]
+    [Display(GroupName = "PBR質感", Name = "透過屈折", Description = "0で不透明、1でガラスや水のような透過・屈折表現になります（3Dモデル・ガラス向け）。")]
     [AnimationSlider("F2", "", 0, 1)]
     [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
     public Animation Transmission { get; } = new Animation(0.0, 0.0, 1.0);
 
-    [Display(GroupName = "PBR質感", Name = "屈折率 (IOR)", Description = "ガラスは約1.45〜1.52、水は1.33、ダイヤモンドは2.42です。")]
+    [Display(GroupName = "PBR質感", Name = "屈折率", Description = "ガラスは約1.45〜1.52、水は1.33、ダイヤモンドは2.42です。")]
     [AnimationSlider("F2", "", 1.0, 2.5)]
     [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
     public Animation Ior { get; } = new Animation(1.45, 1.0, 2.5);
 
-    [Display(GroupName = "PBR質感", Name = "反射・乗算ティント色", Description = "ベースカラー（および金属時の鏡面反射色）に乗算される色味です。")]
+    [Display(GroupName = "PBR質感", Name = "表面下散乱", Description = "肌・ろう・葉などの表面下散乱（光が内部を透ける表現・Cycles）の強さです。")]
+    [AnimationSlider("F2", "", 0, 1)]
+    [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
+    public Animation Subsurface { get; } = new Animation(0.0, 0.0, 1.0);
+
+    [Display(GroupName = "PBR質感", Name = "表面下散乱色")]
+    [ColorPicker]
+    [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
+    public Color SubsurfaceColor
+    {
+        get => subsurfaceColor;
+        set => Set(ref subsurfaceColor, value);
+    }
+    private Color subsurfaceColor = Color.FromRgb(255, 130, 90);
+
+    [Display(GroupName = "PBR質感", Name = "布光沢", Description = "ベルベットや衣類のフチに出る柔らかい繊維反射の強さです（Cycles）。")]
+    [AnimationSlider("F2", "", 0, 1)]
+    [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
+    public Animation Sheen { get; } = new Animation(0.0, 0.0, 1.0);
+
+    [Display(GroupName = "PBR質感", Name = "異方性反射", Description = "ブラシ仕上げ金属や髪の毛のように一方向に伸びるハイライトの強さです（0=等方性・Cycles）。")]
+    [AnimationSlider("F2", "", 0, 1)]
+    [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
+    public Animation Anisotropic { get; } = new Animation(0.0, 0.0, 1.0);
+
+    [Display(GroupName = "PBR質感", Name = "異方性回転", Description = "ヘアライン（異方性）方向の回転角度（°）です。")]
+    [AnimationSlider("F1", "°", -180, 180)]
+    [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
+    public Animation AnisotropicRotation { get; } = new Animation(0.0, -360.0, 360.0);
+
+    [Display(GroupName = "Cycles 特殊設定", Name = "影のみ出力", Description = "オブジェクト本体を透明化し、他の物体から落ちる影だけをアルファ付きで合成します（実写・2D背景合成用）。")]
+    [ToggleSlider]
+    public bool ShadowCatcher
+    {
+        get => shadowCatcher;
+        set => Set(ref shadowCatcher, value);
+    }
+    private bool shadowCatcher = false;
+
+    [Display(GroupName = "PBR質感", Name = "反射ティント色", Description = "ベースカラー（および金属時の鏡面反射色）に乗算される色味です。")]
     [ColorPicker]
     [ShowPropertyEditorWhen(nameof(Preset), D3DMaterialPreset.Custom)]
     public Color TintColor
@@ -147,6 +198,15 @@ public class D3DMaterialVideoEffect : VideoEffectBase
         float clearcoat = Math.Clamp((float)Clearcoat.GetValue(frame, length, fps), 0f, 1f);
         float transmission = Math.Clamp((float)Transmission.GetValue(frame, length, fps), 0f, 1f);
         float ior = Math.Clamp((float)Ior.GetValue(frame, length, fps), 1.0f, 2.5f);
+        float subsurface = Math.Clamp((float)Subsurface.GetValue(frame, length, fps), 0f, 1f);
+        float sheen = Math.Clamp((float)Sheen.GetValue(frame, length, fps), 0f, 1f);
+        float anisotropic = Math.Clamp((float)Anisotropic.GetValue(frame, length, fps), 0f, 1f);
+        float anisoRotDeg = (float)AnisotropicRotation.GetValue(frame, length, fps);
+        bool isShadowCatcher = ShadowCatcher;
+        Vector3 sssColLinear = new Vector3(
+            SrgbByteToLinear(SubsurfaceColor.R),
+            SrgbByteToLinear(SubsurfaceColor.G),
+            SrgbByteToLinear(SubsurfaceColor.B));
         float emissiveInt = MathF.Max(0f, (float)EmissiveIntensity.GetValue(frame, length, fps));
         float normalStrength = Math.Clamp((float)NormalStrength.GetValue(frame, length, fps), 0f, 5f);
         float uvScale = Math.Clamp((float)UvScale.GetValue(frame, length, fps), 0.05f, 100f);
@@ -211,6 +271,33 @@ public class D3DMaterialVideoEffect : VideoEffectBase
                 ior = 1.45f;
                 tintLinear = Vector4.One;
                 break;
+            case D3DMaterialPreset.ShadowCatcher:
+                isShadowCatcher = true;
+                metallic = 0.0f;
+                roughness = 0.90f;
+                break;
+            case D3DMaterialPreset.SubsurfaceSkin:
+                metallic = 0.0f;
+                roughness = 0.42f;
+                clearcoat = 0.12f;
+                subsurface = 0.75f;
+                sssColLinear = new Vector3(1.0f, 0.25f, 0.12f);
+                tintLinear = Vector4.One;
+                break;
+            case D3DMaterialPreset.Velvet:
+                metallic = 0.0f;
+                roughness = 0.78f;
+                clearcoat = 0.0f;
+                sheen = 0.85f;
+                tintLinear = Vector4.One;
+                break;
+            case D3DMaterialPreset.BrushedAnisoMetal:
+                metallic = 1.0f;
+                roughness = 0.25f;
+                clearcoat = 0.0f;
+                anisotropic = 0.85f;
+                tintLinear = new Vector4(0.90f, 0.92f, 0.95f, 1f);
+                break;
         }
 
         Vector4 emissiveLinear = new Vector4(
@@ -227,6 +314,12 @@ public class D3DMaterialVideoEffect : VideoEffectBase
             Clearcoat = clearcoat,
             Transmission = transmission,
             Ior = ior,
+            Subsurface = subsurface,
+            SubsurfaceColor = sssColLinear,
+            Sheen = sheen,
+            ShadowCatcher = isShadowCatcher,
+            Anisotropic = anisotropic,
+            AnisotropicRotationDeg = anisoRotDeg,
             TintColor = tintLinear,
             EmissiveColor = emissiveLinear,
             NormalMapPath = string.IsNullOrWhiteSpace(NormalMapPath) ? null : NormalMapPath,
@@ -243,7 +336,7 @@ public class D3DMaterialVideoEffect : VideoEffectBase
     }
 
     protected override IEnumerable<IAnimatable> GetAnimatables() =>
-        new IAnimatable[] { Metallic, Roughness, Clearcoat, Transmission, Ior, EmissiveIntensity, NormalStrength, UvScale };
+        new IAnimatable[] { Metallic, Roughness, Clearcoat, Transmission, Ior, Subsurface, Sheen, Anisotropic, AnisotropicRotation, EmissiveIntensity, NormalStrength, UvScale };
 
     public override IEnumerable<string> CreateExoVideoFilters(int keyFrameIndex, ExoOutputDescription exoOutputDescription)
         => Array.Empty<string>();

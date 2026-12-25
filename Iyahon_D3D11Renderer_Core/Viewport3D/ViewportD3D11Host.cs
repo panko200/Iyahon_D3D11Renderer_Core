@@ -66,6 +66,19 @@ internal sealed class ViewportD3D11Host : HwndHost
         }
     }
 
+    public bool TryGetCursorClientPx(out System.Numerics.Vector2 clientPx)
+    {
+        clientPx = default;
+        if (_disposed || Handle == IntPtr.Zero)
+            return false;
+        if (!GetCursorPos(out var pt))
+            return false;
+        if (!ScreenToClient(Handle, ref pt))
+            return false;
+        clientPx = new System.Numerics.Vector2(pt.X, pt.Y);
+        return true;
+    }
+
     internal static Key ResolveKeyFromWin32Message(IntPtr wParam, IntPtr lParam)
     {
         int vkey = unchecked((int)wParam.ToInt64()) & 0xFF;
@@ -611,4 +624,19 @@ internal sealed class ViewportD3D11Host : HwndHost
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
 }

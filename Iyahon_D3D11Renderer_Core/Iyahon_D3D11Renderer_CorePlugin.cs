@@ -43,7 +43,10 @@ public class Iyahon_D3D11Renderer_CorePlugin : IPlugin
             D3DEffectRegistry.Register<CubeD3DEffect>();
             D3DEffectRegistry.Register<SphereD3DEffect>();
             D3DEffectRegistry.Register<ExtrusionD3DEffect>();
-            Log("D3Dエフェクト登録完了（立方体, 球, 押し出し）");
+            D3DEffectRegistry.Register<MeshDeformD3DEffect>();
+            D3DEffectRegistry.Register<ModifierMeshD3DEffect>();
+            D3DEffectRegistry.Register<ParticleD3DEffect>();
+            Log("D3Dエフェクト登録完了（立方体, 球, 押し出し, 3Dメッシュ変形, モディファイアメッシュ, パーティクル）");
 
             // ObjLoader連携の初期化（ObjLoaderがインストールされていなければ何もしない）
             ObjLoaderBridge.Initialize();

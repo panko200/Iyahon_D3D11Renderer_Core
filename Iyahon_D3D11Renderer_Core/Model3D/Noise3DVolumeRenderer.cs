@@ -601,6 +601,12 @@ IsoPSOut PS_Noise3D_Iso(PSInput input)
         try
         {
             const Vortice.D3DCompiler.ShaderFlags compileFlags = Vortice.D3DCompiler.ShaderFlags.OptimizationLevel1;
+            ShaderBytecodeCache.PrecompileBatch(
+                new ShaderCompileSpec("Noise3D_VS_v3", HlslSource, "VS_Noise3D", "vs_5_0", "noise3d_shader", compileFlags),
+                new ShaderCompileSpec("Noise3D_PS_Back_v3", HlslSource, "PS_NoiseBackPos", "ps_5_0", "noise3d_shader", compileFlags),
+                new ShaderCompileSpec("Noise3D_PS_Surf_v3", HlslSource, "PS_Noise3D_Surface", "ps_5_0", "noise3d_shader", compileFlags),
+                new ShaderCompileSpec("Noise3D_PS_Vol_v3", HlslSource, "PS_Noise3D_Volume", "ps_5_0", "noise3d_shader", compileFlags),
+                new ShaderCompileSpec("Noise3D_PS_Iso_v3", HlslSource, "PS_Noise3D_Iso", "ps_5_0", "noise3d_shader", compileFlags));
             var vsBytes = ShaderBytecodeCache.GetOrCompile("Noise3D_VS_v3", HlslSource, "VS_Noise3D", "vs_5_0", "noise3d_shader", compileFlags);
             var psBackBytes = ShaderBytecodeCache.GetOrCompile("Noise3D_PS_Back_v3", HlslSource, "PS_NoiseBackPos", "ps_5_0", "noise3d_shader", compileFlags);
             var psSurfBytes = ShaderBytecodeCache.GetOrCompile("Noise3D_PS_Surf_v3", HlslSource, "PS_Noise3D_Surface", "ps_5_0", "noise3d_shader", compileFlags);

@@ -28,3 +28,15 @@ internal sealed class DepthSortValueProvider : IValueProvider
     public object? GetValue(object target)
         => target is IVideoItem item ? DepthSortRendererPatch.IsEnabledForItem(item) : (object?)false;
 }
+
+internal sealed class DisableLightingValueProvider : IValueProvider
+{
+    public void SetValue(object target, object? value)
+    {
+        if (target is IVideoItem item && value is bool b)
+            DepthSortRendererPatch.SetLightingDisabledForItem(item, b);
+    }
+
+    public object? GetValue(object target)
+        => target is IVideoItem item ? DepthSortRendererPatch.IsLightingDisabledForItem(item) : (object?)false;
+}

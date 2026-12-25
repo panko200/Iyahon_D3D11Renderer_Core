@@ -13,6 +13,32 @@ using Vortice.Mathematics;
 namespace Iyahon_D3D11Renderer_Core;
 
 /// <summary>
+/// ボリュメトリックフォグ用ライティング／シャドウリソースバインディング。
+/// </summary>
+internal readonly struct VolumetricLightingBindings
+{
+    public readonly ID3D11Buffer? CbLighting;
+    public readonly ID3D11ShaderResourceView? ShadowArraySrv;
+    public readonly ID3D11ShaderResourceView? LightBufferSrv;
+    public readonly ID3D11ShaderResourceView? ShadowBufferSrv;
+    public readonly ID3D11SamplerState? SamplerShadowCmp;
+
+    public VolumetricLightingBindings(
+        ID3D11Buffer? cbLighting,
+        ID3D11ShaderResourceView? shadowArraySrv,
+        ID3D11ShaderResourceView? lightBufferSrv,
+        ID3D11ShaderResourceView? shadowBufferSrv,
+        ID3D11SamplerState? samplerShadowCmp)
+    {
+        CbLighting = cbLighting;
+        ShadowArraySrv = shadowArraySrv;
+        LightBufferSrv = lightBufferSrv;
+        ShadowBufferSrv = shadowBufferSrv;
+        SamplerShadowCmp = samplerShadowCmp;
+    }
+}
+
+/// <summary>
 /// 現代リアルタイム3Dポストプロセス（Half-Res GTAO / SSGI / SSR / コンタクトシャドウ / フォグ / ゴッドレイ / Karis Bloom / トーンマッピング）。
 /// すべてリニア FP16 HDR 空間で処理し、通常時は SDR トーンマップ出力、HDRInjector 有効時は実 FP16 HDR 出力を行う。
 /// </summary>
@@ -56,6 +82,8 @@ internal sealed class PostProcessPipeline : IDisposable
         public Vector4 InvCamColY;            // xyz = colY of invCam, w = invCam.M42
         public Vector4 GodRayParams;          // xy = lightScreenUV, z = GodRayIntensity, w = GodRayDecay
         public Vector4 GodRayColorAndDensity; // rgb = linear ray color, w = GodRayDensity
+        public Vector4 FogExtraParams;        // x = FogMode (0=Exp,1=Vol,2=Linear), y = HeightFalloff, z = FogScattering, w = AnisotropyG
+        public Vector4 FogBgAndDomLight;      // xyz = dominant light color (linear), w = FogBackgroundBlend
     }
 
     private IntPtr _devicePointer = IntPtr.Zero;
@@ -74,13 +102,19 @@ internal sealed class PostProcessPipeline : IDisposable
     private ID3D11PixelShader? _psSsrBlurV;
     private ID3D11PixelShader? _psGodRayMask;
     private ID3D11PixelShader? _psGodRayBlur;
+    private ID3D11PixelShader? _psCyclesGodRayMask;
+    private ID3D11PixelShader? _psCyclesGodRayComposite;
     private ID3D11PixelShader? _psApplyAoGi;
     private ID3D11PixelShader? _psBloomPrefilter;
     private ID3D11PixelShader? _psBloomDownsample;
     private ID3D11PixelShader? _psBloomUpsample;
     private ID3D11PixelShader? _psToneMapComposite;
+    private ID3D11PixelShader? _psVolFog;
+    private ID3D11PixelShader? _psVolFogBlurH;
+    private ID3D11PixelShader? _psVolFogBlurV;
 
     private ID3D11Buffer? _cbPost;
+    private ID3D11Buffer? _cbVolFog;
     private ID3D11BlendState? _blendAdditive;
 
     // Half-res GTAO targets (R8_UNorm)
@@ -128,6 +162,16 @@ internal sealed class PostProcessPipeline : IDisposable
     private ID3D11Texture2D? _godRayTempTex;
     private ID3D11RenderTargetView? _godRayTempRtv;
     private ID3D11ShaderResourceView? _godRayTempSrv;
+
+    // Half-res Volumetric Fog targets (R16G16B16A16_Float: rgb = inScatter, a = transmittance)
+    private int _vfHalfW;
+    private int _vfHalfH;
+    private ID3D11Texture2D? _volFogTex;
+    private ID3D11RenderTargetView? _volFogRtv;
+    private ID3D11ShaderResourceView? _volFogSrv;
+    private ID3D11Texture2D? _volFogTempTex;
+    private ID3D11RenderTargetView? _volFogTempRtv;
+    private ID3D11ShaderResourceView? _volFogTempSrv;
 
     // Full-res HDR scratch for AO/GI/SSR/Fog/GodRay composite
     private int _fullW;
@@ -181,6 +225,8 @@ cbuffer CbPost : register(b0)
     float4 InvCamColY;
     float4 GodRayParams;
     float4 GodRayColorAndDensity;
+    float4 FogExtraParams;
+    float4 FogBgAndDomLight;
 };
 
 Texture2D    gTex0           : register(t0);
@@ -191,6 +237,7 @@ Texture2D    gGbufNormalRough: register(t4);
 Texture2D    gGbufSpecMeta   : register(t5);
 Texture2D    gSsrTex         : register(t6);
 Texture2D    gGodRayTex      : register(t7);
+Texture2D    gVolFogTex      : register(t8);
 SamplerState gLinear         : register(s0);
 SamplerState gPoint          : register(s1);
 
@@ -700,6 +747,42 @@ float4 PS_GodRayBlur(PSInput input) : SV_Target
     return float4(accum / float(Samples), 1.0);
 }
 
+float4 PS_CyclesGodRayMask(PSInput input) : SV_Target
+{
+    if (GodRayParams.z <= 0.001) return float4(0.0, 0.0, 0.0, 0.0);
+
+    float2 uv = input.UV;
+    float cycDepth = gTex1.SampleLevel(gPoint, uv, 0).a;
+    if (cycDepth < 5e5)
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float aspect = SrcWidth / max(SrcHeight, 1.0);
+    float2 delta = (uv - GodRayParams.xy) * float2(aspect, 1.0);
+    float distToSunSq = dot(delta, delta);
+    float sunDisc = exp(-distToSunSq * 4.5);
+
+    float4 bg = gTex0.SampleLevel(gLinear, uv, 0);
+    float3 skyVal = (bg.a > 0.5)
+        ? (min(bg.rgb / bg.a, float3(4.0, 4.0, 4.0)) * 0.65 + GodRayColorAndDensity.rgb * 0.6)
+        : GodRayColorAndDensity.rgb;
+
+    return float4(skyVal * (0.25 + 1.25 * sunDisc), 1.0);
+}
+
+float4 PS_CyclesGodRayComposite(PSInput input) : SV_Target
+{
+    float4 src = gTex0.SampleLevel(gLinear, input.UV, 0);
+    float3 gr = gGodRayTex.SampleLevel(gLinear, input.UV, 0).rgb * GodRayParams.z;
+    if (src.a < 0.001)
+    {
+        float grA = saturate(max(gr.r, max(gr.g, gr.b)));
+        return float4(gr, grA);
+    }
+    return float4(src.rgb + gr * src.a, src.a);
+}
+
 // --- Depth-aware Upsample & Composite AO + SSGI + SSR + Contact Shadow + Fog + GodRays ---
 float3 EnvBRDFApproxPost(float3 F0, float roughness, float ndv)
 {
@@ -779,6 +862,112 @@ void SampleAoGiUpsampled(float2 uv, float dC, out float outAo, out float3 outGi)
     outGi = giAcc / wSum;
 }
 
+float4 SampleVolFogUpsampled(float2 uv, float dC)
+{
+    float distC = IsBackgroundDepth(dC) ? 100000.0 : LinearDistFromDepth(dC);
+    float2 halfTexel = float2(RcpDstWidth, RcpDstHeight);
+    float4 volAcc = float4(0.0, 0.0, 0.0, 0.0);
+    float wSum = 0.0;
+
+    [unroll]
+    for (int dy = -1; dy <= 1; dy += 2)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx += 2)
+        {
+            float2 suv = saturate(uv + float2(dx, dy) * halfTexel * 0.5);
+            float dS = gTex1.SampleLevel(gPoint, suv, 0).r;
+            float distS = IsBackgroundDepth(dS) ? 100000.0 : LinearDistFromDepth(dS);
+            float relDiff = abs(distS - distC) / max(distC * 0.08, 25.0);
+            float w = exp(-relDiff * relDiff * 4.0) + 1e-4;
+            volAcc += gVolFogTex.SampleLevel(gLinear, suv, 0) * w;
+            wSum += w;
+        }
+    }
+
+    return volAcc / wSum;
+}
+
+float EvalFogPhaseHG(float cosTheta, float g)
+{
+    float gc = clamp(g, -0.85, 0.92);
+    float g2 = gc * gc;
+    float denom = max(1.0 + g2 - 2.0 * gc * cosTheta, 0.015);
+    return min((1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom)) * 4.0, 8.0);
+}
+
+void ComputeAnalyticalFog(
+    float3 posC,
+    float distC,
+    bool isBg,
+    out float3 outScatter,
+    out float outTrans)
+{
+    float fogDensity = FogColorAndDensity.w;
+    if (fogDensity <= 0.0001)
+    {
+        outScatter = float3(0.0, 0.0, 0.0);
+        outTrans = 1.0;
+        return;
+    }
+
+    float fogStart = FogRangeAndHeight.x;
+    float fogEnd = max(FogRangeAndHeight.y, fogStart + 50.0);
+    float heightStr = saturate(FogRangeAndHeight.z);
+    float heightBaseY = FogRangeAndHeight.w;
+    float heightFalloff = max(FogExtraParams.y, 30.0);
+    float fogScatter = max(FogExtraParams.z, 0.0);
+    float anisoG = FogExtraParams.w;
+
+    float3 rayDirC = normalize(posC - float3(0.0, 0.0, 1000.0));
+    float3 lDirC = normalize(ContactLightDirAndLen.xyz);
+    float cosTheta = dot(rayDirC, lDirC);
+    float hg = EvalFogPhaseHG(cosTheta, anisoG);
+    float3 inScatterCol = FogColorAndDensity.rgb
+        + FogBgAndDomLight.rgb * FogColorAndDensity.rgb * hg * fogScatter * 0.35;
+
+    float effectiveDist = isBg ? fogEnd : distC;
+
+    if (FogExtraParams.x > 1.5)
+    {
+        // Linear (legacy-compatible)
+        float distFactor = saturate((effectiveDist - fogStart) / max(fogEnd - fogStart, 1.0));
+        float worldY = dot(posC, InvCamColY.xyz) + InvCamColY.w;
+        float heightFactor = exp(-max(0.0, heightBaseY - worldY) / heightFalloff);
+        float fogAmount = saturate(distFactor * fogDensity * lerp(1.0, heightFactor * 1.4, heightStr));
+        outScatter = inScatterCol;
+        outTrans = 1.0 - fogAmount;
+        return;
+    }
+
+    // Physical Beer-Lambert exponential distance + analytical height fog integral
+    float distRange = max(fogEnd - fogStart, 100.0);
+    float pathLen = max(effectiveDist - fogStart, 0.0);
+    if (pathLen <= 0.01)
+    {
+        outScatter = float3(0.0, 0.0, 0.0);
+        outTrans = 1.0;
+        return;
+    }
+
+    float sigma = (fogDensity * 3.2) / distRange;
+    float camWorldY = 1000.0 * InvCamColY.z + InvCamColY.w;
+    float hitWorldY = dot(posC, InvCamColY.xyz) + InvCamColY.w;
+    float startWorldY = lerp(camWorldY, hitWorldY, saturate(fogStart / max(effectiveDist, 1.0)));
+
+    float a0 = max(0.0, heightBaseY - startWorldY) / heightFalloff;
+    float a1 = max(0.0, heightBaseY - hitWorldY) / heightFalloff;
+    float da = a1 - a0;
+    float hAvg = (abs(da) < 1e-4)
+        ? exp(-0.5 * (a0 + a1))
+        : saturate((exp(-a0) - exp(-a1)) / da);
+    float heightMul = lerp(1.0, clamp(hAvg * 1.6, 0.05, 2.0), heightStr);
+
+    float opticalDepth = sigma * pathLen * heightMul;
+    outTrans = exp(-opticalDepth);
+    outScatter = inScatterCol;
+}
+
 float4 PS_ApplyAoGi(PSInput input) : SV_Target
 {
     float4 src = gTex0.SampleLevel(gPoint, input.UV, 0);
@@ -787,18 +976,47 @@ float4 PS_ApplyAoGi(PSInput input) : SV_Target
         : float3(0.0, 0.0, 0.0);
 
     float dC = gTex1.SampleLevel(gPoint, input.UV, 0).r;
-    if (src.a <= 1e-4 || IsBackgroundDepth(dC))
+    bool isBg = (src.a <= 1e-4 || IsBackgroundDepth(dC));
+    if (isBg)
     {
+        float3 bgPremul = (src.a > 1e-4) ? src.rgb : float3(0.0, 0.0, 0.0);
+        float bgAlpha = saturate(src.a);
+        float bgBlend = saturate(FogBgAndDomLight.w);
+
+        if (FogColorAndDensity.w > 0.0001 && bgBlend > 0.001)
+        {
+            if (FogExtraParams.x > 0.5 && FogExtraParams.x < 1.5)
+            {
+                float4 vol = SampleVolFogUpsampled(input.UV, dC);
+                float volFogAlpha = saturate((1.0 - vol.a) * bgBlend);
+                bgPremul = bgPremul * lerp(1.0, vol.a, bgBlend) + vol.rgb * bgBlend;
+                bgAlpha = saturate(bgAlpha + volFogAlpha * (1.0 - bgAlpha));
+            }
+            else
+            {
+                float3 farPosC = ReconstructCamPos(input.UV, 0.5048);
+                float3 fogScat;
+                float fogTrans;
+                ComputeAnalyticalFog(farPosC, FogRangeAndHeight.y, true, fogScat, fogTrans);
+                float fogAmount = saturate((1.0 - fogTrans) * bgBlend);
+                bgPremul = bgPremul * (1.0 - fogAmount) + fogScat * fogAmount;
+                bgAlpha = saturate(bgAlpha + fogAmount * (1.0 - bgAlpha));
+            }
+        }
+
         if (GodRayParams.z > 0.001)
         {
             float rayLuma = dot(godRay, float3(0.2126, 0.7152, 0.0722));
             float rayAlpha = saturate(rayLuma / (1.0 + rayLuma) * 1.4);
-            if (src.a <= 1e-4)
+            if (bgAlpha <= 1e-4)
                 return float4(godRay, rayAlpha);
-            float outA = saturate(src.a + rayAlpha * (1.0 - src.a));
-            return float4(src.rgb + godRay, outA);
+            float outA = saturate(bgAlpha + rayAlpha * (1.0 - bgAlpha));
+            return float4(bgPremul + godRay, outA);
         }
-        return src;
+
+        if (bgAlpha <= 1e-4)
+            return float4(0.0, 0.0, 0.0, 0.0);
+        return float4(bgPremul, bgAlpha);
     }
 
     float3 posC = ReconstructCamPos(input.UV, dC);
@@ -849,14 +1067,21 @@ float4 PS_ApplyAoGi(PSInput input) : SV_Target
         }
     }
 
-    // Distance + Height Atmospheric Fog
+    // Atmospheric Fog (Exponential / Volumetric / Linear)
     if (FogColorAndDensity.w > 0.0001)
     {
-        float distFactor = saturate((distC - FogRangeAndHeight.x) / max(FogRangeAndHeight.y - FogRangeAndHeight.x, 1.0));
-        float worldY = dot(posC, InvCamColY.xyz) + InvCamColY.w;
-        float heightFactor = saturate((worldY - FogRangeAndHeight.w) / 600.0 + 0.5);
-        float fogAmount = saturate(distFactor * FogColorAndDensity.w * lerp(1.0, heightFactor * 1.4, FogRangeAndHeight.z));
-        combined = lerp(combined, FogColorAndDensity.rgb, fogAmount);
+        if (FogExtraParams.x > 0.5 && FogExtraParams.x < 1.5)
+        {
+            float4 vol = SampleVolFogUpsampled(input.UV, dC);
+            combined = combined * vol.a + vol.rgb;
+        }
+        else
+        {
+            float3 fogScat;
+            float fogTrans;
+            ComputeAnalyticalFog(posC, distC, false, fogScat, fogTrans);
+            combined = combined * fogTrans + fogScat * (1.0 - fogTrans);
+        }
     }
 
     combined += godRay;
@@ -1110,6 +1335,30 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
 
         try
         {
+            ShaderBytecodeCache.PrecompileBatch(
+                new ShaderCompileSpec("Post_VS", ShaderSource, "VS_Post", "vs_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_Gtao", ShaderSource, "PS_Gtao", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_AoBlurH", ShaderSource, "PS_AoBlurH", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_AoBlurV", ShaderSource, "PS_AoBlurV", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_Ssgi", ShaderSource, "PS_Ssgi", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_GiBlurH", ShaderSource, "PS_GiBlurH", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_GiBlurV", ShaderSource, "PS_GiBlurV", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_Ssr", ShaderSource, "PS_Ssr", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_SsrBlurH", ShaderSource, "PS_SsrBlurH", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_SsrBlurV", ShaderSource, "PS_SsrBlurV", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_GodRayMask", ShaderSource, "PS_GodRayMask", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_GodRayBlur", ShaderSource, "PS_GodRayBlur", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_CyclesGodRayMask", ShaderSource, "PS_CyclesGodRayMask", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_CyclesGodRayComp", ShaderSource, "PS_CyclesGodRayComposite", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_ApplyAoGi", ShaderSource, "PS_ApplyAoGi", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_BloomPre", ShaderSource, "PS_BloomPrefilter", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_BloomDown", ShaderSource, "PS_BloomDownsample", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_BloomUp", ShaderSource, "PS_BloomUpsample", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("Post_PS_ToneMap", ShaderSource, "PS_ToneMapComposite", "ps_5_0", "post_shader"),
+                new ShaderCompileSpec("VolFog_PS", VolumetricFogShaderCode.HlslCode, "PS_VolumetricFog", "ps_5_0", "volfog_shader"),
+                new ShaderCompileSpec("VolFog_PS_BlurH", VolumetricFogShaderCode.HlslCode, "PS_VolFogBlurH", "ps_5_0", "volfog_shader"),
+                new ShaderCompileSpec("VolFog_PS_BlurV", VolumetricFogShaderCode.HlslCode, "PS_VolFogBlurV", "ps_5_0", "volfog_shader"));
+
             var vsBytes = ShaderBytecodeCache.GetOrCompile("Post_VS", ShaderSource, "VS_Post", "vs_5_0", "post_shader");
             var psGtaoBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_Gtao", ShaderSource, "PS_Gtao", "ps_5_0", "post_shader");
             var psAoHBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_AoBlurH", ShaderSource, "PS_AoBlurH", "ps_5_0", "post_shader");
@@ -1122,11 +1371,16 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
             var psSsrVBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_SsrBlurV", ShaderSource, "PS_SsrBlurV", "ps_5_0", "post_shader");
             var psGrMaskBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_GodRayMask", ShaderSource, "PS_GodRayMask", "ps_5_0", "post_shader");
             var psGrBlurBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_GodRayBlur", ShaderSource, "PS_GodRayBlur", "ps_5_0", "post_shader");
+            var psCycGrMaskBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_CyclesGodRayMask", ShaderSource, "PS_CyclesGodRayMask", "ps_5_0", "post_shader");
+            var psCycGrCompBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_CyclesGodRayComp", ShaderSource, "PS_CyclesGodRayComposite", "ps_5_0", "post_shader");
             var psApplyBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_ApplyAoGi", ShaderSource, "PS_ApplyAoGi", "ps_5_0", "post_shader");
             var psPreBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_BloomPre", ShaderSource, "PS_BloomPrefilter", "ps_5_0", "post_shader");
             var psDownBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_BloomDown", ShaderSource, "PS_BloomDownsample", "ps_5_0", "post_shader");
             var psUpBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_BloomUp", ShaderSource, "PS_BloomUpsample", "ps_5_0", "post_shader");
             var psToneBytes = ShaderBytecodeCache.GetOrCompile("Post_PS_ToneMap", ShaderSource, "PS_ToneMapComposite", "ps_5_0", "post_shader");
+            var psVolFogBytes = ShaderBytecodeCache.GetOrCompile("VolFog_PS", VolumetricFogShaderCode.HlslCode, "PS_VolumetricFog", "ps_5_0", "volfog_shader");
+            var psVolBlurHBytes = ShaderBytecodeCache.GetOrCompile("VolFog_PS_BlurH", VolumetricFogShaderCode.HlslCode, "PS_VolFogBlurH", "ps_5_0", "volfog_shader");
+            var psVolBlurVBytes = ShaderBytecodeCache.GetOrCompile("VolFog_PS_BlurV", VolumetricFogShaderCode.HlslCode, "PS_VolFogBlurV", "ps_5_0", "volfog_shader");
 
             if (vsBytes == null || psGtaoBytes == null || psAoHBytes == null || psAoVBytes == null ||
                 psSsgiBytes == null || psGiHBytes == null || psGiVBytes == null ||
@@ -1149,13 +1403,19 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
             _psSsrBlurV = device.CreatePixelShader(psSsrVBytes);
             _psGodRayMask = device.CreatePixelShader(psGrMaskBytes);
             _psGodRayBlur = device.CreatePixelShader(psGrBlurBytes);
+            if (psCycGrMaskBytes != null) _psCyclesGodRayMask = device.CreatePixelShader(psCycGrMaskBytes);
+            if (psCycGrCompBytes != null) _psCyclesGodRayComposite = device.CreatePixelShader(psCycGrCompBytes);
             _psApplyAoGi = device.CreatePixelShader(psApplyBytes);
             _psBloomPrefilter = device.CreatePixelShader(psPreBytes);
             _psBloomDownsample = device.CreatePixelShader(psDownBytes);
             _psBloomUpsample = device.CreatePixelShader(psUpBytes);
             _psToneMapComposite = device.CreatePixelShader(psToneBytes);
+            if (psVolFogBytes != null) _psVolFog = device.CreatePixelShader(psVolFogBytes);
+            if (psVolBlurHBytes != null) _psVolFogBlurH = device.CreatePixelShader(psVolBlurHBytes);
+            if (psVolBlurVBytes != null) _psVolFogBlurV = device.CreatePixelShader(psVolBlurVBytes);
 
             _cbPost = device.CreateBuffer(new BufferDescription(Marshal.SizeOf<CbPost>(), BindFlags.ConstantBuffer));
+            _cbVolFog = device.CreateBuffer(new BufferDescription(Marshal.SizeOf<VolumetricFogShaderCode.CbVolFog>(), BindFlags.ConstantBuffer));
 
             var addDesc = new BlendDescription { AlphaToCoverageEnable = false, IndependentBlendEnable = false };
             addDesc.RenderTarget[0] = new RenderTargetBlendDescription
@@ -1234,7 +1494,9 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         int screenHeight,
         in Matrix4x4 cameraMatrix,
         IReadOnlyList<LightData> activeLights,
-        in AtmosphereParameters atmosphere)
+        in AtmosphereParameters atmosphere,
+        in VolumetricLightingBindings volBindings = default,
+        float perspectiveDistance = 1000f)
     {
         var settings = D3D11RendererSettings.Default;
         bool wantAo = settings.EnableSsao && settings.SsaoIntensity > 0.001;
@@ -1245,6 +1507,8 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         bool fogFromEffect = atmosphere.Enabled && atmosphere.EnableFog && atmosphere.FogDensity > 0.0001f;
         bool fogFromGlobal = !atmosphere.EnableFog && settings.EnableFog && settings.FogDensity > 0.0001;
         bool wantFog = fogFromEffect || fogFromGlobal;
+        FogMode effectiveFogMode = fogFromEffect ? atmosphere.FogMode : settings.FogMode;
+        bool wantVolFog = wantFog && effectiveFogMode == FogMode.Volumetric && _psVolFog != null && _cbVolFog != null;
 
         bool grFromEffect = atmosphere.Enabled && atmosphere.EnableGodRays && atmosphere.GodRayIntensity > 0.001f;
         bool grFromGlobal = !atmosphere.EnableGodRays && settings.EnableGodRays && settings.GodRayIntensity > 0.001;
@@ -1256,6 +1520,7 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
             DisposeGiTargets();
             DisposeSsrTargets();
             DisposeGodRayTargets();
+            DisposeVolFogTargets();
             DisposeHdrPostTarget();
             return (hdrSceneTex, hdrSceneRtv, hdrSceneSrv);
         }
@@ -1267,6 +1532,7 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         if (wantGi) EnsureGiTargets(device, halfW, halfH); else DisposeGiTargets();
         if (wantSsr) EnsureSsrTargets(device, halfW, halfH); else DisposeSsrTargets();
         if (wantGodRays) EnsureGodRayTargets(device, halfW, halfH); else DisposeGodRayTargets();
+        if (wantVolFog) EnsureVolFogTargets(device, halfW, halfH); else DisposeVolFogTargets();
         EnsureHdrPostTarget(device, renderWidth, renderHeight);
 
         if (_hdrPostTex == null || _hdrPostRtv == null || _hdrPostSrv == null)
@@ -1276,7 +1542,7 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
 
         LightManager.ComputeDominantLightScreenAndDir(
             activeLights, in cameraMatrix, screenWidth, screenHeight,
-            out Vector3 lightDirCam, out _, out Vector2 lightScreenUv, out Vector3 domLightColor, out float lightVis);
+            out Vector3 lightDirCam, out bool hasDomLight, out Vector2 lightScreenUv, out Vector3 domLightColor, out float lightVis, perspectiveDistance);
 
         if (!Matrix4x4.Invert(cameraMatrix, out var invCam))
             invCam = Matrix4x4.Identity;
@@ -1287,6 +1553,16 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         float fogEnd = fogFromEffect ? atmosphere.FogEnd : MathF.Max((float)settings.FogStart + 50f, (float)settings.FogEnd);
         float heightFogStr = fogFromEffect ? atmosphere.HeightFogStrength : 0f;
         float heightFogBaseY = fogFromEffect ? atmosphere.HeightFogBaseY : 300f;
+        float heightFalloff = fogFromEffect && atmosphere.HeightFogFalloff > 1f ? atmosphere.HeightFogFalloff : 400f;
+        float fogScattering = fogFromEffect ? atmosphere.FogScattering : 0.5f;
+        float fogAnisotropy = fogFromEffect ? atmosphere.FogAnisotropy : 0.65f;
+        float fogBgBlend = fogFromEffect ? atmosphere.FogBackgroundBlend : 0.7f;
+        float volIntensity = fogFromEffect ? atmosphere.VolumetricIntensity : 1.0f;
+        float volMaxDist = fogFromEffect && atmosphere.VolumetricMaxDistance > 10f ? atmosphere.VolumetricMaxDistance : MathF.Max(fogEnd, 4000f);
+        int volSteps = fogFromEffect && atmosphere.VolumetricStepCount > 0 ? atmosphere.VolumetricStepCount : (int)settings.VolumetricFogQuality;
+        float volNoiseStr = fogFromEffect ? atmosphere.VolumetricNoiseStrength : 0.25f;
+        float volNoiseScale = fogFromEffect && atmosphere.VolumetricNoiseScale > 1f ? atmosphere.VolumetricNoiseScale : 300f;
+        float volNoiseOff = fogFromEffect ? atmosphere.VolumetricNoiseOffset : 0f;
 
         Vector3 rayColor = grFromEffect
             ? atmosphere.GodRayColor
@@ -1305,17 +1581,83 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         ctx.OMSetDepthStencilState(depthDisabled, 0);
         ctx.OMSetBlendState(blendOpaqueCopy, null, unchecked((int)0xFFFFFFFF));
         ctx.VSSetShader(_vsPost);
+
+        // 0. Half-res 3D Raymarched Volumetric Fog + Depth-aware Bilateral Blur
+        if (wantVolFog && _volFogRtv != null && _volFogTempRtv != null && _volFogTempSrv != null && _volFogSrv != null)
+        {
+            var camNorm = MatrixTransformHelper.ComputeNormalMatrix(cameraMatrix);
+            Matrix4x4.Invert(camNorm, out var invCamNorm);
+            Vector3 domLightWorldDir = Vector3.TransformNormal(lightDirCam, invCamNorm);
+            if (domLightWorldDir.LengthSquared() > 1e-6f)
+                domLightWorldDir = Vector3.Normalize(domLightWorldDir);
+            else
+                domLightWorldDir = Vector3.Normalize(new Vector3(-0.3f, 0.5f, 1.0f));
+
+            var vfCb = new VolumetricFogShaderCode.CbVolFog
+            {
+                ScreenParams = new Vector4(screenWidth * 0.5f, screenHeight * 0.5f, 1f / halfW, 1f / halfH),
+                FogColorAndDensity = new Vector4(fogColor, fogDensity),
+                FogRangeAndHeight = new Vector4(fogStart, fogEnd, heightFogStr, heightFogBaseY),
+                VolParams = new Vector4(heightFalloff, volIntensity, fogAnisotropy, volMaxDist),
+                NoiseParams = new Vector4(volNoiseStr, volNoiseScale, volNoiseOff, volSteps),
+                ScatterParams = new Vector4(fogScattering, hasDomLight ? 1f : 0f, fogBgBlend, 0f),
+                DomLightDirAndPad = new Vector4(domLightWorldDir, 0f),
+                DomLightColorAndPad = new Vector4(domLightColor, 0f),
+            };
+            vfCb.SetInvCamera(in invCam);
+            ctx.UpdateSubresource(in vfCb, _cbVolFog!);
+            ctx.PSSetConstantBuffer(0, _cbVolFog);
+            if (volBindings.CbLighting != null) ctx.PSSetConstantBuffer(1, volBindings.CbLighting);
+            ctx.PSSetSampler(0, samplerLinear);
+            if (volBindings.SamplerShadowCmp != null) ctx.PSSetSampler(1, volBindings.SamplerShadowCmp);
+            ctx.PSSetSampler(2, samplerPoint);
+
+            ctx.RSSetViewport(new Viewport(0, 0, halfW, halfH, 0f, 1f));
+            ctx.OMSetRenderTargets(_volFogRtv, null);
+            ctx.PSSetShader(_psVolFog);
+            ctx.PSSetShaderResource(0, depthSrv);
+            ctx.PSSetShaderResource(2, volBindings.ShadowArraySrv!);
+            ctx.PSSetShaderResource(3, volBindings.LightBufferSrv!);
+            ctx.PSSetShaderResource(4, volBindings.ShadowBufferSrv!);
+            ctx.Draw(4, 0);
+
+            // Unbind lighting/shadow before bilateral blur
+            ctx.PSSetShaderResource(2, null!);
+            ctx.PSSetShaderResource(3, null!);
+            ctx.PSSetShaderResource(4, null!);
+            ctx.PSSetConstantBuffer(1, null!);
+
+            if (_psVolFogBlurH != null && _psVolFogBlurV != null)
+            {
+                ctx.OMSetRenderTargets(_volFogTempRtv, null);
+                ctx.PSSetShader(_psVolFogBlurH);
+                ctx.PSSetShaderResource(1, _volFogSrv);
+                ctx.Draw(4, 0);
+
+                ctx.PSSetShaderResource(1, null!);
+                ctx.OMSetRenderTargets(_volFogRtv, null);
+                ctx.PSSetShader(_psVolFogBlurV);
+                ctx.PSSetShaderResource(1, _volFogTempSrv);
+                ctx.Draw(4, 0);
+            }
+
+            ctx.PSSetShaderResource(0, null!);
+            ctx.PSSetShaderResource(1, null!);
+            ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!, null);
+        }
+
         ctx.PSSetSampler(0, samplerLinear);
         ctx.PSSetSampler(1, samplerPoint);
 
+        float invFovScale = 1000f / DepthSortRenderer.ResolvePerspectiveDistance(perspectiveDistance);
         var cb = new CbPost
         {
             SrcWidth = renderWidth,
             SrcHeight = renderHeight,
             RcpSrcWidth = 1f / Math.Max(1, renderWidth),
             RcpSrcHeight = 1f / Math.Max(1, renderHeight),
-            HalfScreenW = screenWidth * 0.5f,
-            HalfScreenH = screenHeight * 0.5f,
+            HalfScreenW = screenWidth * 0.5f * invFovScale,
+            HalfScreenH = screenHeight * 0.5f * invFovScale,
             RcpDstWidth = 1f / halfW,
             RcpDstHeight = 1f / halfH,
             AoIntensity = wantAo ? (float)settings.SsaoIntensity : 0f,
@@ -1337,6 +1679,12 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
             InvCamColY = new Vector4(invCam.M12, invCam.M22, invCam.M32, invCam.M42),
             GodRayParams = new Vector4(lightScreenUv.X, lightScreenUv.Y, wantGodRays ? rayIntensity : 0f, rayDecay),
             GodRayColorAndDensity = new Vector4(rayColor, rayDensity),
+            FogExtraParams = new Vector4(
+                wantVolFog ? 1f : (effectiveFogMode == FogMode.Linear ? 2f : 0f),
+                heightFalloff,
+                fogScattering,
+                fogAnisotropy),
+            FogBgAndDomLight = new Vector4(domLightColor, fogBgBlend),
         };
         ctx.UpdateSubresource(in cb, _cbPost!);
         ctx.PSSetConstantBuffer(0, _cbPost);
@@ -1459,12 +1807,117 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         ctx.PSSetShaderResource(3, wantGi && _giFinalSrv != null ? _giFinalSrv : hdrSceneSrv);
         ctx.PSSetShaderResource(6, wantSsr && _ssrSrv != null ? _ssrSrv : hdrSceneSrv);
         ctx.PSSetShaderResource(7, wantGodRays && _godRaySrv != null ? _godRaySrv : hdrSceneSrv);
+        ctx.PSSetShaderResource(8, wantVolFog && _volFogSrv != null ? _volFogSrv : hdrSceneSrv);
         ctx.Draw(4, 0);
 
         UnbindSrvs(ctx);
         ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!, null);
 
         return (_hdrPostTex, _hdrPostRtv, _hdrPostSrv);
+    }
+
+    public ID3D11ShaderResourceView ApplyCyclesGodRays(
+        ID3D11Device device,
+        ID3D11DeviceContext ctx,
+        ID3D11ShaderResourceView cyclesHdrSrv,
+        ID3D11ShaderResourceView? cyclesNormalDepthSrv,
+        ID3D11InputLayout quadInputLayout,
+        ID3D11Buffer quadVb,
+        int vertexStride,
+        ID3D11SamplerState samplerLinear,
+        ID3D11SamplerState samplerPoint,
+        ID3D11BlendState blendOpaqueCopy,
+        ID3D11DepthStencilState depthDisabled,
+        ID3D11RasterizerState rasterizer,
+        int renderWidth,
+        int renderHeight,
+        int screenWidth,
+        int screenHeight,
+        in Matrix4x4 cameraMatrix,
+        IReadOnlyList<LightData> activeLights,
+        in AtmosphereParameters atmosphere,
+        float perspectiveDistance = 1000f)
+    {
+        if (!_initialized || cyclesNormalDepthSrv == null || _psCyclesGodRayMask == null || _psCyclesGodRayComposite == null || _psGodRayBlur == null)
+            return cyclesHdrSrv;
+
+        var settings = D3D11RendererSettings.Default;
+        bool grFromEffect = atmosphere.Enabled && atmosphere.EnableGodRays && atmosphere.GodRayIntensity > 0.001f;
+        bool grFromGlobal = !atmosphere.EnableGodRays && settings.EnableGodRays && settings.GodRayIntensity > 0.001;
+        if (!grFromEffect && !grFromGlobal)
+            return cyclesHdrSrv;
+
+        int halfW = Math.Max(1, renderWidth / 2);
+        int halfH = Math.Max(1, renderHeight / 2);
+        EnsureGodRayTargets(device, halfW, halfH);
+        EnsureHdrPostTarget(device, renderWidth, renderHeight);
+        if (_godRayTempRtv == null || _godRayRtv == null || _godRayTempSrv == null || _godRaySrv == null || _hdrPostRtv == null || _hdrPostSrv == null)
+            return cyclesHdrSrv;
+
+        LightManager.ComputeDominantLightScreenAndDir(
+            activeLights, in cameraMatrix, screenWidth, screenHeight,
+            out _, out _, out Vector2 lightScreenUv, out Vector3 domLightColor, out float lightVis, perspectiveDistance);
+
+        Vector3 rayColor = grFromEffect ? atmosphere.GodRayColor : (domLightColor * 1.1f);
+        float rayIntensity = (grFromEffect ? atmosphere.GodRayIntensity : (float)settings.GodRayIntensity) * (0.25f + 0.75f * lightVis);
+        float rayDecay = grFromEffect ? atmosphere.GodRayDecay : 0.95f;
+        float rayDensity = grFromEffect ? atmosphere.GodRayDensity : 0.90f;
+
+        if (rayIntensity <= 0.001f)
+            return cyclesHdrSrv;
+
+        ctx.IASetInputLayout(quadInputLayout);
+        ctx.IASetVertexBuffer(0, quadVb, vertexStride, 0);
+        ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
+        ctx.RSSetState(rasterizer);
+        ctx.OMSetDepthStencilState(depthDisabled, 0);
+        ctx.OMSetBlendState(blendOpaqueCopy, null, unchecked((int)0xFFFFFFFF));
+        ctx.VSSetShader(_vsPost);
+        ctx.PSSetSampler(0, samplerLinear);
+        ctx.PSSetSampler(1, samplerPoint);
+
+        var cb = new CbPost
+        {
+            SrcWidth = renderWidth,
+            SrcHeight = renderHeight,
+            RcpSrcWidth = 1f / Math.Max(1, renderWidth),
+            RcpSrcHeight = 1f / Math.Max(1, renderHeight),
+            RcpDstWidth = 1f / halfW,
+            RcpDstHeight = 1f / halfH,
+            GodRayParams = new Vector4(lightScreenUv.X, lightScreenUv.Y, rayIntensity, rayDecay),
+            GodRayColorAndDensity = new Vector4(rayColor, rayDensity),
+        };
+        ctx.UpdateSubresource(in cb, _cbPost!);
+        ctx.PSSetConstantBuffer(0, _cbPost);
+
+        // 1. Half-res God Ray mask from Cycles NormalDepth.a
+        ctx.RSSetViewport(new Viewport(0, 0, halfW, halfH, 0f, 1f));
+        ctx.OMSetRenderTargets(_godRayTempRtv, null);
+        ctx.PSSetShader(_psCyclesGodRayMask);
+        ctx.PSSetShaderResource(0, cyclesHdrSrv);
+        ctx.PSSetShaderResource(1, cyclesNormalDepthSrv);
+        ctx.Draw(4, 0);
+
+        // 2. Half-res radial blur
+        ctx.PSSetShaderResource(0, null!);
+        ctx.OMSetRenderTargets(_godRayRtv, null);
+        ctx.PSSetShader(_psGodRayBlur);
+        ctx.PSSetShaderResource(0, _godRayTempSrv);
+        ctx.Draw(4, 0);
+
+        // 3. Full-res composite into _hdrPostRtv
+        ctx.PSSetShaderResource(0, null!);
+        ctx.PSSetShaderResource(1, null!);
+        ctx.RSSetViewport(new Viewport(0, 0, renderWidth, renderHeight, 0f, 1f));
+        ctx.OMSetRenderTargets(_hdrPostRtv, null);
+        ctx.PSSetShader(_psCyclesGodRayComposite);
+        ctx.PSSetShaderResource(0, cyclesHdrSrv);
+        ctx.PSSetShaderResource(7, _godRaySrv);
+        ctx.Draw(4, 0);
+
+        UnbindSrvs(ctx);
+        ctx.OMSetRenderTargets((ID3D11RenderTargetView)null!, null);
+        return _hdrPostSrv;
     }
 
     public void ApplyBloomAndToneMap(
@@ -1482,13 +1935,18 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         ID3D11RasterizerState rasterizer,
         int width,
         int height,
-        bool isHdrOutput)
+        bool isHdrOutput,
+        bool disableBloom = false,
+        ToneMappingMode? overrideToneMapping = null)
     {
         if (!_initialized) return;
 
         var settings = D3D11RendererSettings.Default;
-        bool wantBloom = settings.EnableBloom && settings.BloomIntensity > 0.001;
-        float exposureMult = MathF.Pow(2f, (float)settings.Exposure);
+        bool wantBloom = !disableBloom && settings.EnableBloom && settings.BloomIntensity > 0.001;
+        ToneMappingMode activeToneMode = overrideToneMapping ?? settings.ToneMapping;
+        float exposureMult = (disableBloom && overrideToneMapping == ToneMappingMode.None)
+            ? 1f
+            : MathF.Pow(2f, (float)settings.Exposure);
         float threshold = (float)settings.BloomThreshold;
 
         if (wantBloom)
@@ -1582,7 +2040,7 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
             RcpSrcHeight = 1f / Math.Max(1, height),
             BloomIntensity = hasBloom ? (float)settings.BloomIntensity * 0.25f : 0f,
             ExposureMult = exposureMult,
-            ToneMode = (float)(int)settings.ToneMapping,
+            ToneMode = (float)(int)activeToneMode,
             PeakLuminance = (float)settings.HdrPeakLuminance,
             IsHdrOutput = isHdrOutput ? 1f : 0f,
             DitherScale = isHdrOutput ? 0f : 1f,
@@ -1608,6 +2066,34 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         ctx.PSSetShaderResource(5, null!);
         ctx.PSSetShaderResource(6, null!);
         ctx.PSSetShaderResource(7, null!);
+        ctx.PSSetShaderResource(8, null!);
+    }
+
+    private void EnsureVolFogTargets(ID3D11Device device, int halfW, int halfH)
+    {
+        if (_volFogTex != null && _vfHalfW == halfW && _vfHalfH == halfH)
+        {
+            var desc = _volFogTex.Description;
+            if (desc.Width == halfW && desc.Height == halfH) return;
+        }
+        DisposeVolFogTargets();
+        _vfHalfW = halfW;
+        _vfHalfH = halfH;
+
+        CreateRt2D(device, halfW, halfH, Format.R16G16B16A16_Float, out _volFogTex, out _volFogRtv, out _volFogSrv);
+        CreateRt2D(device, halfW, halfH, Format.R16G16B16A16_Float, out _volFogTempTex, out _volFogTempRtv, out _volFogTempSrv);
+    }
+
+    private void DisposeVolFogTargets()
+    {
+        _volFogRtv?.Dispose(); _volFogRtv = null;
+        _volFogSrv?.Dispose(); _volFogSrv = null;
+        _volFogTex?.Dispose(); _volFogTex = null;
+        _volFogTempRtv?.Dispose(); _volFogTempRtv = null;
+        _volFogTempSrv?.Dispose(); _volFogTempSrv = null;
+        _volFogTempTex?.Dispose(); _volFogTempTex = null;
+        _vfHalfW = 0;
+        _vfHalfH = 0;
     }
 
     private void EnsureSsrTargets(ID3D11Device device, int halfW, int halfH)
@@ -1816,6 +2302,7 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         DisposeGiTargets();
         DisposeSsrTargets();
         DisposeGodRayTargets();
+        DisposeVolFogTargets();
         DisposeHdrPostTarget();
         DisposeBloomPyramid();
     }
@@ -1836,12 +2323,18 @@ float4 PS_ToneMapComposite(PSInput input) : SV_Target
         _psSsrBlurV?.Dispose(); _psSsrBlurV = null;
         _psGodRayMask?.Dispose(); _psGodRayMask = null;
         _psGodRayBlur?.Dispose(); _psGodRayBlur = null;
+        _psCyclesGodRayMask?.Dispose(); _psCyclesGodRayMask = null;
+        _psCyclesGodRayComposite?.Dispose(); _psCyclesGodRayComposite = null;
         _psApplyAoGi?.Dispose(); _psApplyAoGi = null;
         _psBloomPrefilter?.Dispose(); _psBloomPrefilter = null;
         _psBloomDownsample?.Dispose(); _psBloomDownsample = null;
         _psBloomUpsample?.Dispose(); _psBloomUpsample = null;
         _psToneMapComposite?.Dispose(); _psToneMapComposite = null;
+        _psVolFog?.Dispose(); _psVolFog = null;
+        _psVolFogBlurH?.Dispose(); _psVolFogBlurH = null;
+        _psVolFogBlurV?.Dispose(); _psVolFogBlurV = null;
         _cbPost?.Dispose(); _cbPost = null;
+        _cbVolFog?.Dispose(); _cbVolFog = null;
         _blendAdditive?.Dispose(); _blendAdditive = null;
 
         _devicePointer = IntPtr.Zero;

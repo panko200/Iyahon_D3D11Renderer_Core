@@ -55,6 +55,7 @@ internal sealed class ObjModelRenderer : IDisposable
     private const int ObjVertexStride = 48;
 
     private ID3D11VertexShader? _vs;
+    private ID3D11VertexShader? _vsInstanced;
     private ID3D11GeometryShader? _gsWireframe;
     private ID3D11PixelShader? _psOpaque;
     private ID3D11PixelShader? _psSemiTrans;
@@ -240,6 +241,13 @@ float4 PS_ObjSil(PSSilIn input) : SV_Target
     clip(a - Params.w);
     return float4(a, a, a, a);
 }
+
+float4 PS_ObjWire(PSSilIn input) : SV_Target
+{
+    float a = saturate(BaseColor.a * Params.z);
+    clip(a - 0.004);
+    return float4(BaseColor.rgb * a, a);
+}
 ";
 
     private sealed class SmoothNormalFallbackEntry : IDisposable
@@ -274,7 +282,9 @@ float4 PS_ObjSil(PSSilIn input) : SV_Target
     private ID3D11Buffer? _cbOutline;
     private ID3D11VertexShader? _vsSil;
     private ID3D11PixelShader? _psSil;
+    private ID3D11PixelShader? _psWire;
     private ID3D11Buffer? _cbSil;
+    private ID3D11RasterizerState? _rasterizerWireframeCullNone;
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<ID3D11Buffer, SmoothNormalFallbackEntry> _fallbackSmoothNormals = new();
     private ID3D11Texture2D? _whiteTexture;
     private ID3D11ShaderResourceView? _whiteSrv;
@@ -314,6 +324,92 @@ cbuffer CbObjModel : register(b0)
 };
 ";
 
+    private static readonly string InstancedVsSource = ShaderSourcePrefix + @"
+struct VSInstInput
+{
+    float3 Pos    : POSITION;
+    float3 Normal : NORMAL;
+    float2 UV     : TEXCOORD0;
+    float4 Color  : COLOR;
+    uint   InstId : SV_InstanceID;
+};
+
+struct PSInput
+{
+    float4 Pos      : SV_POSITION;
+    float3 Normal   : TEXCOORD0;
+    float2 UV       : TEXCOORD1;
+    float4 Color    : TEXCOORD2;
+    float  Op       : TEXCOORD3;
+    float3 WorldPos : TEXCOORD4;
+    float3 Bary     : TEXCOORD5;
+    float3 HslShift : TEXCOORD6;
+};
+
+struct GpuParticleInstance
+{
+    row_major float4x4 World;
+    row_major float4x4 NormalMat;
+    float4 ColorTint;
+    float4 HslShift;
+};
+
+StructuredBuffer<GpuParticleInstance> gParticleInstances : register(t12);
+
+float3 InstLinearToSrgb(float3 c)
+{
+    c = max(c, 0.0);
+    return float3(
+        (c.r <= 0.0031308) ? (12.92 * c.r) : (1.055 * pow(c.r, 1.0 / 2.4) - 0.055),
+        (c.g <= 0.0031308) ? (12.92 * c.g) : (1.055 * pow(c.g, 1.0 / 2.4) - 0.055),
+        (c.b <= 0.0031308) ? (12.92 * c.b) : (1.055 * pow(c.b, 1.0 / 2.4) - 0.055));
+}
+
+PSInput VS_Obj_Instanced(VSInstInput input)
+{
+    PSInput o;
+    GpuParticleInstance inst = gParticleInstances[input.InstId];
+    if (inst.ColorTint.a <= 0.002)
+    {
+        o.Pos = float4(-2.0, -2.0, -2.0, 1.0);
+        o.Normal = float3(0.0, 1.0, 0.0);
+        o.UV = float2(0.0, 0.0);
+        o.Color = float4(0.0, 0.0, 0.0, 0.0);
+        o.Op = 0.0;
+        o.WorldPos = float3(0.0, 0.0, 0.0);
+        o.Bary = float3(1.0, 1.0, 1.0);
+        o.HslShift = float3(0.0, 0.0, 0.0);
+        return o;
+    }
+
+    float4 worldPos = mul(float4(input.Pos, 1.0), inst.World);
+    if (HalfWidth > 0.0)
+    {
+        float4 pos = mul(worldPos, ViewProjMatrix);
+        o.Pos.x =  pos.x / HalfWidth;
+        o.Pos.y = -pos.y / HalfHeight;
+        o.Pos.z = -pos.z / 200000.0 + 0.5 * pos.w;
+        o.Pos.w =  pos.w;
+    }
+    else
+    {
+        o.Pos = mul(worldPos, ViewProjMatrix);
+    }
+
+    o.Normal = normalize(mul(input.Normal, (float3x3)inst.NormalMat));
+    o.UV = input.UV;
+    float4 baseVc = (input.Color.r == 0.0 && input.Color.g == 0.0 && input.Color.b == 0.0 && input.Color.a == 0.0)
+        ? float4(1.0, 1.0, 1.0, 1.0)
+        : input.Color;
+    o.Color = float4(baseVc.rgb * InstLinearToSrgb(inst.ColorTint.rgb), baseVc.a);
+    o.Op = Opacity * inst.ColorTint.a;
+    o.WorldPos = worldPos.xyz;
+    o.Bary = float3(1.0, 1.0, 1.0);
+    o.HslShift = inst.HslShift.xyz;
+    return o;
+}
+";
+
     private static readonly string ShaderSource = ShaderSourcePrefix + LightingShaderCode.HlslCode + @"
 struct VSInput
 {
@@ -332,6 +428,7 @@ struct PSInput
     float  Op       : TEXCOORD3;
     float3 WorldPos : TEXCOORD4;
     float3 Bary     : TEXCOORD5;
+    float3 HslShift : TEXCOORD6;
 };
 
 struct OITOutput
@@ -374,6 +471,7 @@ PSInput VS_Obj(VSInput input)
     o.Op = Opacity;
     o.WorldPos = worldPos.xyz;
     o.Bary = float3(1.0, 1.0, 1.0);
+    o.HslShift = float3(0.0, 0.0, 0.0);
     return o;
 }
 
@@ -425,6 +523,33 @@ float3 CalcSimpleLgt(float3 normal)
     return ambient + diffuse;
 }
 
+float3 ApplyObjHslShiftSrgb(float3 srgb, float3 hslShift)
+{
+    float maxC = max(srgb.r, max(srgb.g, srgb.b));
+    float minC = min(srgb.r, min(srgb.g, srgb.b));
+    float d = maxC - minC;
+    float l = 0.5 * (maxC + minC);
+
+    float h = 0.0;
+    float s = 0.0;
+    if (d > 1e-5)
+    {
+        s = d / max(1e-5, 1.0 - abs(2.0 * l - 1.0));
+        if (maxC == srgb.r) h = fmod((srgb.g - srgb.b) / d + 6.0, 6.0);
+        else if (maxC == srgb.g) h = (srgb.b - srgb.r) / d + 2.0;
+        else h = (srgb.r - srgb.g) / d + 4.0;
+        h /= 6.0;
+    }
+
+    h = frac(h + hslShift.x);
+    s = saturate(s * (1.0 + hslShift.y));
+    l = saturate(l * (1.0 + hslShift.z));
+
+    float chr = (1.0 - abs(2.0 * l - 1.0)) * s;
+    float3 k = clamp(abs(frac(h + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    return (k - 0.5) * chr + l;
+}
+
 float4 SampleObjBase(PSInput input)
 {
     float2 baseUv = LayerUvExtra.z > 0.5 ? ApplyLayerUv(input.UV) : input.UV;
@@ -438,12 +563,34 @@ float4 SampleObjBase(PSInput input)
     {
         vertexColor = float4(1.0, 1.0, 1.0, 1.0);
     }
-    return texColor * vertexColor * BaseColor;
+    float4 baseCol = texColor * vertexColor * BaseColor;
+    if (abs(input.HslShift.x) > 1e-4 || abs(input.HslShift.y) > 1e-4 || abs(input.HslShift.z) > 1e-4)
+    {
+        baseCol.rgb = ApplyObjHslShiftSrgb(max(baseCol.rgb, 0.0), input.HslShift);
+    }
+    return baseCol;
 }
 
 float2 ShaderLutUv(float x, float rowV)
 {
     return float2(saturate(x) * (1023.0 / 1024.0) + (0.5 / 1024.0), rowV);
+}
+
+float3 AlignNormalTwoSided(float3 n, float3 worldPos, float3 V)
+{
+    float3 gN = cross(ddx(worldPos), ddy(worldPos));
+    float gLenSq = dot(gN, gN);
+    if (gLenSq > 1e-12)
+    {
+        gN *= rsqrt(gLenSq);
+        if (dot(gN, V) < 0.0) gN = -gN;
+        if (dot(n, gN) < 0.0) n = -n;
+    }
+    else if (dot(n, V) < 0.0)
+    {
+        n = -n;
+    }
+    return n;
 }
 
 float3 ComputeObjLighting(
@@ -458,7 +605,7 @@ float3 ComputeObjLighting(
     float3 V = CameraWorldPosAndPageSize.xyz - input.WorldPos;
     float vLenSq = dot(V, V);
     V = (vLenSq > 1e-6) ? (V * rsqrt(vLenSq)) : float3(0.0, 0.0, 1.0);
-    if (dot(n, V) < 0.0) n = -n;
+    n = AlignNormalTwoSided(n, input.WorldPos, V);
 
     float2 dUv = input.UV * max(DetailParams.w, 0.001);
     if (DetailParams.y > 0.5)
@@ -552,11 +699,25 @@ float3 ComputeObjLighting(
         ext.Bitangent = float3(0.0, 1.0, 0.0);
     }
 
+    bool isUnlit = (MaterialParams.w >= 1.5);
+    bool hasEmissiveMap = (MaterialParams.w > 0.5 && MaterialParams.w < 1.5) || (MaterialParams.w >= 2.5);
+    bool isWb = (WbParams0.x > 0.5);
+    bool isToon = (!isUnlit && !isWb && abs(lutMode - 1.0) < 0.25);
+    bool useExt = !isUnlit && (isToon || (!isWb && (
+        ext.CoatWeight > 0.001 || ext.ThinFilmThickness > 1.0 || abs(ext.Anisotropic) > 0.001 ||
+        ext.SubsurfaceWeight > 0.001 || ext.SheenWeight > 0.001 || ext.DiffuseRoughness > 0.001 ||
+        ext.IsDiffuseOnly > 0.5)));
+
     float3 lit;
-    if (abs(lutMode - 1.0) < 0.25)
+    [branch]
+    if (isUnlit)
     {
-        // ShaderToRgb (Toon / Cel Shading): capture real scene lights + shadows then sample LUT
+        lit = albedoLinear;
+    }
+    else if (useExt)
+    {
         float3 dDiff, dSpec, amb;
+        [branch]
         if (UseSimpleLight > 0.5)
         {
             CalcSimpleLgtPbrExtended(albedoLinear, n, input.WorldPos, metallic, roughness, 0.75, 0.04, ext, dDiff, dSpec);
@@ -566,8 +727,25 @@ float3 ComputeObjLighting(
         {
             CalcDynamicPbrPartsExtended(albedoLinear, n, input.WorldPos, input.Pos.xy, metallic, roughness, 0.04, ext, dDiff, dSpec, amb);
         }
-        float3 rawLit = dDiff + dSpec + amb;
-        float litLum = dot(max(rawLit, 0.0), float3(0.2126, 0.7152, 0.0722));
+        lit = dDiff + dSpec + amb;
+    }
+    else
+    {
+        [branch]
+        if (UseSimpleLight > 0.5)
+        {
+            lit = CalcSimpleLgtPbrEx(albedoLinear, n, input.WorldPos, metallic, roughness, clearcoat, 0.75);
+        }
+        else
+        {
+            lit = CalcDynamicLgtPbrEx(albedoLinear, n, input.WorldPos, input.Pos.xy, metallic, roughness, clearcoat);
+        }
+    }
+
+    [branch]
+    if (isToon)
+    {
+        float litLum = dot(max(lit, 0.0), float3(0.2126, 0.7152, 0.0722));
         float rampCoord = pow(saturate(litLum), 0.55);
         float4 toonCol = gShaderLut.SampleLevel(gSampler, ShaderLutUv(rampCoord, 0.25), 0);
         float4 toonEm = gShaderLut.SampleLevel(gSampler, ShaderLutUv(rampCoord, 0.75), 0);
@@ -579,42 +757,18 @@ float3 ComputeObjLighting(
         }
         else
         {
-            lit = rawLit * SrgbToLinearUnclamped(toonCol.rgb)
+            lit = lit * SrgbToLinearUnclamped(toonCol.rgb)
                 + SrgbToLinearUnclamped(toonEm.rgb) * ShaderLutParams.w
                 + lutExtraEmissive;
         }
     }
     else
     {
-        bool useExt = (ext.CoatWeight > 0.001 || ext.ThinFilmThickness > 1.0 || abs(ext.Anisotropic) > 0.001 ||
-                       ext.SubsurfaceWeight > 0.001 || ext.SheenWeight > 0.001 || ext.DiffuseRoughness > 0.001 ||
-                       ext.IsDiffuseOnly > 0.5);
-        if (useExt)
-        {
-            float3 dDiff, dSpec, amb;
-            if (UseSimpleLight > 0.5)
-            {
-                CalcSimpleLgtPbrExtended(albedoLinear, n, input.WorldPos, metallic, roughness, 0.75, 0.04, ext, dDiff, dSpec);
-                lit = dDiff + dSpec;
-            }
-            else
-            {
-                CalcDynamicPbrPartsExtended(albedoLinear, n, input.WorldPos, input.Pos.xy, metallic, roughness, 0.04, ext, dDiff, dSpec, amb);
-                lit = dDiff + dSpec + amb;
-            }
-        }
-        else
-        {
-            lit = (UseSimpleLight > 0.5)
-                ? CalcSimpleLgtPbrEx(albedoLinear, n, input.WorldPos, metallic, roughness, clearcoat, 0.75)
-                : CalcDynamicLgtPbrEx(albedoLinear, n, input.WorldPos, input.Pos.xy, metallic, roughness, clearcoat);
-        }
-
-        if (EmissiveColor.w > 0.0)
+        if (EmissiveColor.w > 0.0 && (isUnlit || !isWb || WbParams0.z < 0.5))
         {
             float2 emUv = LayerUvExtra.w > 0.5 ? ApplyLayerUv(input.UV) : input.UV;
             float3 emVal = EmissiveColor.rgb * EmissiveColor.w;
-            if (MaterialParams.w > 0.5)
+            if (hasEmissiveMap)
             {
                 float4 emSample = gEmissiveMap.Sample(gSampler, emUv);
                 if (LayerUvExtra.w > 0.5 && emSample.a > 1e-4 && emSample.a < 0.999)
@@ -626,7 +780,10 @@ float3 ComputeObjLighting(
                 lit += emVal;
             }
         }
-        lit += lutExtraEmissive;
+        if (!isWb)
+        {
+            lit += lutExtraEmissive;
+        }
     }
 
     outNormal = n;
@@ -725,7 +882,7 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
     float3 n = normalize(input.Normal);
     float3 V = normalize(CameraWorldPosAndPageSize.xyz - input.WorldPos);
     if (dot(V, V) < 1e-6) V = float3(0.0, 0.0, 1.0);
-    if (dot(n, V) < 0.0) n = -n;
+    n = AlignNormalTwoSided(n, input.WorldPos, V);
 
     float2 dUv = input.UV * max(DetailParams.w, 0.001);
     if (DetailParams.y > 0.5)
@@ -754,11 +911,37 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
 
     float ior = clamp(GlassParams.y > 1.0 ? GlassParams.y : 1.5, 1.01, 3.0);
 
+    bool isUnlit = (MaterialParams.w >= 1.5);
+    bool hasEmissiveMap = (MaterialParams.w > 0.5 && MaterialParams.w < 1.5) || (MaterialParams.w >= 2.5);
+    float3 emTerm = float3(0.0, 0.0, 0.0);
+    if (EmissiveColor.w > 0.0)
+    {
+        float3 emVal = EmissiveColor.rgb * EmissiveColor.w;
+        if (hasEmissiveMap)
+        {
+            float3 emTex = SrgbToLinearUnclamped(gEmissiveMap.Sample(gSampler, input.UV).rgb);
+            emTerm = emTex * emVal;
+        }
+        else
+        {
+            emTerm = emVal;
+        }
+    }
+
+    if (isUnlit)
+    {
+        return float4((albedoLinear + emTerm) * finalAlpha, finalAlpha);
+    }
+
     float3 specReflect, diffuseLit, fresnelF;
     CalcGlassSurfaceLighting(
         albedoLinear, n, input.WorldPos, input.Pos.xy,
         m, r, clearcoat, ior,
         specReflect, diffuseLit, fresnelF);
+    if (WbParams0.x > 0.5)
+    {
+        return float4(diffuseLit * finalAlpha, finalAlpha);
+    }
 
     float3 refrDir = ComputeSolidRefractDir(V, n, ior);
     float viewDist = length(CameraWorldPosAndPageSize.xyz - input.WorldPos);
@@ -775,22 +958,7 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
 
     float3 envRefract = (CamBasisX.w > 0.5)
         ? EvaluateEnv(refrDir, r)
-        : (EvaluateEnv(refrDir, r) * ((ScreenParams.w > 0.5 && HalfWidth > 0.0) ? max(EnvParams.x, 0.0) : max(IblIntensity, 0.65)));
-
-    float3 emTerm = float3(0.0, 0.0, 0.0);
-    if (EmissiveColor.w > 0.0)
-    {
-        float3 emVal = EmissiveColor.rgb * EmissiveColor.w;
-        if (MaterialParams.w > 0.5)
-        {
-            float3 emTex = SrgbToLinearUnclamped(gEmissiveMap.Sample(gSampler, input.UV).rgb);
-            emTerm = emTex * emVal;
-        }
-        else
-        {
-            emTerm = emVal;
-        }
-    }
+        : (EvaluateEnv(refrDir, r) * ((ScreenParams.w > 0.5 && HalfWidth > 0.0) ? max(EnvParams.x, 0.0) : (IblIntensity * saturate(AmbientIntensity / 0.30))));
 
     if (CamBasisX.w > 0.5 || HalfWidth <= 0.0 || ScreenParams.w > 0.5)
     {
@@ -822,7 +990,24 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
 
         try
         {
+            ShaderBytecodeCache.PrecompileBatch(
+                new ShaderCompileSpec("Obj_VS", ShaderSource, "VS_Obj", "vs_5_0", "obj_shader"),
+                new ShaderCompileSpec("Obj_VS_Instanced", InstancedVsSource, "VS_Obj_Instanced", "vs_5_0", "obj_inst_vs"),
+                new ShaderCompileSpec("Obj_GS_Wire", ShaderSource, "GS_Obj_Wireframe", "gs_5_0", "obj_shader"),
+                new ShaderCompileSpec("Obj_PS_Opaque", ShaderSource, "PS_Obj", "ps_5_0", "obj_shader"),
+                new ShaderCompileSpec("Obj_PS_Semi", ShaderSource, "PS_Obj_SemiTrans", "ps_5_0", "obj_shader"),
+                new ShaderCompileSpec("Obj_PS_SemiDepth", ShaderSource, "PS_Obj_SemiTransDepthOnly", "ps_5_0", "obj_shader"),
+                new ShaderCompileSpec("Obj_PS_OIT", ShaderSource, "PS_Obj_OIT", "ps_5_0", "obj_shader"),
+                new ShaderCompileSpec("Obj_PS_ShadowAlpha", ShaderSource, "PS_Obj_ShadowAlpha", "ps_5_0", "obj_shader"),
+                new ShaderCompileSpec("Obj_PS_Transmissive", ShaderSource, "PS_Obj_Transmissive", "ps_5_0", "obj_shader"),
+                new ShaderCompileSpec("ObjOutline_VS", OutlineShaderSource, "VS_ObjOutline", "vs_5_0", "obj_outline"),
+                new ShaderCompileSpec("ObjOutline_PS", OutlineShaderSource, "PS_ObjOutline", "ps_5_0", "obj_outline"),
+                new ShaderCompileSpec("ObjSil_VS", SilhouetteShaderSource, "VS_ObjSil", "vs_5_0", "obj_sil"),
+                new ShaderCompileSpec("ObjSil_PS", SilhouetteShaderSource, "PS_ObjSil", "ps_5_0", "obj_sil"),
+                new ShaderCompileSpec("ObjWire_PS", SilhouetteShaderSource, "PS_ObjWire", "ps_5_0", "obj_sil"));
+
             var vsBytes = ShaderBytecodeCache.GetOrCompile("Obj_VS", ShaderSource, "VS_Obj", "vs_5_0", "obj_shader");
+            var vsInstBytes = ShaderBytecodeCache.GetOrCompile("Obj_VS_Instanced", InstancedVsSource, "VS_Obj_Instanced", "vs_5_0", "obj_inst_vs");
             var gsWireBytes = ShaderBytecodeCache.GetOrCompile("Obj_GS_Wire", ShaderSource, "GS_Obj_Wireframe", "gs_5_0", "obj_shader");
             var psOpaqueBytes = ShaderBytecodeCache.GetOrCompile("Obj_PS_Opaque", ShaderSource, "PS_Obj", "ps_5_0", "obj_shader");
             var psSemiBytes = ShaderBytecodeCache.GetOrCompile("Obj_PS_Semi", ShaderSource, "PS_Obj_SemiTrans", "ps_5_0", "obj_shader");
@@ -838,6 +1023,8 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
             }
 
             _vs = device.CreateVertexShader(vsBytes);
+            if (vsInstBytes != null)
+                _vsInstanced = device.CreateVertexShader(vsInstBytes);
             if (gsWireBytes != null)
                 _gsWireframe = device.CreateGeometryShader(gsWireBytes);
             var inputElements = new[]
@@ -915,6 +1102,14 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
                 FrontCounterClockwise = false,
                 DepthClipEnable = false,
             });
+            _rasterizerWireframeCullNone = device.CreateRasterizerState(new RasterizerDescription
+            {
+                FillMode = FillMode.Wireframe,
+                CullMode = CullMode.None,
+                DepthBias = -8,
+                SlopeScaledDepthBias = -0.5f,
+                DepthClipEnable = true,
+            });
 
             var outVsBytes = ShaderBytecodeCache.GetOrCompile("ObjOutline_VS", OutlineShaderSource, "VS_ObjOutline", "vs_5_0", "obj_outline");
             var outPsBytes = ShaderBytecodeCache.GetOrCompile("ObjOutline_PS", OutlineShaderSource, "PS_ObjOutline", "ps_5_0", "obj_outline");
@@ -933,10 +1128,13 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
 
             var silVsBytes = ShaderBytecodeCache.GetOrCompile("ObjSil_VS", SilhouetteShaderSource, "VS_ObjSil", "vs_5_0", "obj_sil");
             var silPsBytes = ShaderBytecodeCache.GetOrCompile("ObjSil_PS", SilhouetteShaderSource, "PS_ObjSil", "ps_5_0", "obj_sil");
+            var wirePsBytes = ShaderBytecodeCache.GetOrCompile("ObjWire_PS", SilhouetteShaderSource, "PS_ObjWire", "ps_5_0", "obj_sil");
             if (silVsBytes != null && silPsBytes != null)
             {
                 _vsSil = device.CreateVertexShader(silVsBytes);
                 _psSil = device.CreatePixelShader(silPsBytes);
+                if (wirePsBytes != null)
+                    _psWire = device.CreatePixelShader(wirePsBytes);
                 _cbSil = device.CreateBuffer(new BufferDescription(Marshal.SizeOf<CbObjSil>(), BindFlags.ConstantBuffer));
             }
 
@@ -1100,9 +1298,18 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
 
         try
         {
+            bool cbDirty = false;
             foreach (var part in model.Parts)
             {
                 if (part.IndexCount <= 0) continue;
+                if (part.HasPartTransform || cbDirty)
+                {
+                    ResolvePartMatrices(in part, in worldMatrix, in normalMatrix, out var pW, out var pN);
+                    cb.WorldMatrix = pW;
+                    cb.NormalMatrix = pN;
+                    ctx.UpdateSubresource(in cb, _cbOutline);
+                    cbDirty = part.HasPartTransform;
+                }
                 ctx.DrawIndexed(part.IndexCount, part.IndexOffset, 0);
             }
         }
@@ -1173,8 +1380,12 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
             foreach (var part in model.Parts)
             {
                 if (part.IndexCount <= 0) continue;
+                Matrix4x4 idMat = Matrix4x4.Identity;
+                ResolvePartMatrices(in part, in worldMatrix, in idMat, out var partWorld, out _);
                 bool wantCullBack = model.CullBackface || part.CullBackface;
-                var nextRs = wantCullBack ? cullBackRs : _rasterizerCullNone;
+                bool pFlip = part.HasPartTransform ? (partWorld.GetDeterminant() > 0f) : flipWinding;
+                var pCullBackRs = pFlip ? (_rasterizerCullBackCw ?? _rasterizerCullBack) : _rasterizerCullBack;
+                var nextRs = wantCullBack ? pCullBackRs : _rasterizerCullNone;
                 if (nextRs != null) ctx.RSSetState(nextRs);
 
                 ID3D11ShaderResourceView? layerAlbedoSrv = part.LayerTextureAlbedoLayerPlusOne > 0
@@ -1185,7 +1396,7 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
 
                 var cb = new CbObjSil
                 {
-                    WorldMatrix = worldMatrix,
+                    WorldMatrix = partWorld,
                     ViewProjMatrix = viewProjMatrix,
                     BaseColor = part.BaseColor * model.TintColor * overrideTintSrgb,
                     Params = new Vector4(halfScreenWidth, halfScreenHeight, opacity, alphaThreshold),
@@ -1194,6 +1405,71 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
                 ctx.VSSetConstantBuffer(0, _cbSil);
                 ctx.PSSetConstantBuffer(0, _cbSil);
                 ctx.PSSetShaderResource(0, (activeTexture ?? _whiteSrv)!);
+                ctx.DrawIndexed(part.IndexCount, part.IndexOffset, 0);
+            }
+        }
+        finally
+        {
+            if (prevRs != null)
+            {
+                ctx.RSSetState(prevRs);
+                prevRs.Dispose();
+            }
+        }
+    }
+
+    public void RenderWireframe(
+        ID3D11Device d3d,
+        ID3D11DeviceContext ctx,
+        ObjModelData model,
+        in Matrix4x4 worldMatrix,
+        in Matrix4x4 viewProjMatrix,
+        Vector4 wireColorLinear)
+    {
+        if (!_initialized || _vsSil == null || _psWire == null || _cbSil == null || _inputLayout == null) return;
+        if (model.Noise3D.Enabled) return;
+
+        IntPtr d3dPtr = d3d.NativePointer;
+        if (!IsSameDevice(model.VertexBuffer, d3dPtr) || !IsSameDevice(model.IndexBuffer, d3dPtr))
+            return;
+
+        ctx.IASetInputLayout(_inputLayout);
+        ctx.IASetVertexBuffer(0, model.VertexBuffer, ObjVertexStride, 0);
+        ctx.IASetIndexBuffer(model.IndexBuffer, Format.R32_UInt, 0);
+        ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        ctx.GSSetShader(null);
+        ctx.VSSetShader(_vsSil);
+        ctx.PSSetShader(_psWire);
+
+        ID3D11RasterizerState? prevRs = ctx.RSGetState();
+        if (_rasterizerWireframeCullNone != null)
+            ctx.RSSetState(_rasterizerWireframeCullNone);
+
+        try
+        {
+            var cb = new CbObjSil
+            {
+                WorldMatrix = worldMatrix,
+                ViewProjMatrix = viewProjMatrix,
+                BaseColor = wireColorLinear,
+                Params = new Vector4(0f, 0f, 1f, 0.004f),
+            };
+            ctx.UpdateSubresource(in cb, _cbSil);
+            ctx.VSSetConstantBuffer(0, _cbSil);
+            ctx.PSSetConstantBuffer(0, _cbSil);
+
+            bool cbDirty = false;
+            foreach (var part in model.Parts)
+            {
+                if (part.IndexCount <= 0) continue;
+                if (part.HasPartTransform || cbDirty)
+                {
+                    Matrix4x4 idMat = Matrix4x4.Identity;
+                    ResolvePartMatrices(in part, in worldMatrix, in idMat, out var pW, out _);
+                    cb.WorldMatrix = pW;
+                    ctx.UpdateSubresource(in cb, _cbSil);
+                    cbDirty = part.HasPartTransform;
+                }
                 ctx.DrawIndexed(part.IndexCount, part.IndexOffset, 0);
             }
         }
@@ -1247,7 +1523,11 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
         float bgWidth = 0f,
         float bgHeight = 0f,
         float bgMaxMip = 0f,
-        bool refractFullEnv = false)
+        bool refractFullEnv = false,
+        ID3D11ShaderResourceView? instanceSrv = null,
+        int instanceCount = 0,
+        bool forceAlphaCapable = false,
+        bool disableLighting = false)
     {
         if (!_initialized || _vs == null || _psOpaque == null) return;
         if (model.Noise3D.Enabled) return;
@@ -1264,12 +1544,16 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
             return;
         }
 
+        bool useInstancing = instanceSrv != null && instanceCount > 0 && _vsInstanced != null && IsSameDevice(instanceSrv, d3dPtr);
+
         ctx.IASetInputLayout(_inputLayout);
         ctx.IASetVertexBuffer(0, model.VertexBuffer, ObjVertexStride, 0);
         ctx.IASetIndexBuffer(model.IndexBuffer, Format.R32_UInt, 0);
         ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
 
-        ctx.VSSetShader(_vs);
+        ctx.VSSetShader(useInstancing ? _vsInstanced : _vs);
+        if (useInstancing)
+            ctx.VSSetShaderResource(12, instanceSrv!);
         ctx.PSSetSampler(0, _sampler);
         ctx.PSSetSampler(4, _detailSampler);
 
@@ -1290,10 +1574,11 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
         ID3D11PixelShader? lastPs = (ID3D11PixelShader?)null;
         bool psInitialized = false;
 
+        bool allowBackfaceCull = mode != ObjRenderMode.Shadow;
         bool flipWinding = worldMatrix.GetDeterminant() > 0f;
         ID3D11RasterizerState? cullBackRs = flipWinding ? (_rasterizerCullBackCw ?? _rasterizerCullBack) : _rasterizerCullBack;
-        bool anyPartCullBack = model.CullBackface;
-        if (!anyPartCullBack)
+        bool anyPartCullBack = allowBackfaceCull && model.CullBackface;
+        if (allowBackfaceCull && !anyPartCullBack)
         {
             foreach (var p in model.Parts)
             {
@@ -1302,10 +1587,12 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
         }
         ID3D11RasterizerState? prevRs = anyPartCullBack ? ctx.RSGetState() : null;
         bool currentCullBack = false;
-        if (model.CullBackface && cullBackRs != null)
+        ID3D11RasterizerState? currentRsObj = null;
+        if (allowBackfaceCull && model.CullBackface && cullBackRs != null)
         {
             ctx.RSSetState(cullBackRs);
             currentCullBack = true;
+            currentRsObj = cullBackRs;
         }
 
         Vector4 overrideTintSrgb = matOverride.Enabled
@@ -1325,17 +1612,19 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
                 if (part.IndexCount <= 0) continue;
                 if (mode == ObjRenderMode.Shadow && part.DisableShadow) continue;
 
+                ResolvePartMatrices(in part, in worldMatrix, in normalMatrix, out var partWorld, out var partNormal);
+
                 if (anyPartCullBack)
                 {
                     bool wantCullBack = model.CullBackface || part.CullBackface;
-                    if (wantCullBack != currentCullBack)
+                    bool partFlip = part.HasPartTransform ? (partWorld.GetDeterminant() > 0f) : flipWinding;
+                    var partCullRs = partFlip ? (_rasterizerCullBackCw ?? _rasterizerCullBack) : _rasterizerCullBack;
+                    var nextRs = wantCullBack ? partCullRs : (prevRs ?? _rasterizerCullNone);
+                    if (nextRs != null && (wantCullBack != currentCullBack || !ReferenceEquals(nextRs, currentRsObj)))
                     {
-                        var nextRs = wantCullBack ? cullBackRs : (prevRs ?? _rasterizerCullNone);
-                        if (nextRs != null)
-                        {
-                            ctx.RSSetState(nextRs);
-                            currentCullBack = wantCullBack;
-                        }
+                        ctx.RSSetState(nextRs);
+                        currentCullBack = wantCullBack;
+                        currentRsObj = nextRs;
                     }
                 }
 
@@ -1365,7 +1654,7 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
 
                 var baseCol = part.BaseColor * model.TintColor * overrideTintSrgb;
 
-                if (isTransPass && opacity * model.TintColor.W * overrideTintSrgb.W >= 0.999f && part.IsOpaque)
+                if (isTransPass && !forceAlphaCapable && opacity * model.TintColor.W * overrideTintSrgb.W >= 0.999f && part.IsOpaque)
                     continue;
 
                 ID3D11ShaderResourceView? layerAlbedoSrv = part.LayerTextureAlbedoLayerPlusOne > 0
@@ -1377,7 +1666,7 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
                     : (IsSameDevice(part.Texture, d3dPtr) ? part.Texture : null);
 
                 ID3D11PixelShader? targetPs = ((mode == ObjRenderMode.Shadow || mode == ObjRenderMode.TransmissiveDepthOnly) &&
-                    activeTexture == null && baseCol.W >= 0.999f && opacity >= 0.999f)
+                    !forceAlphaCapable && activeTexture == null && baseCol.W >= 0.999f && opacity >= 0.999f)
                     ? null
                     : basePs;
 
@@ -1453,15 +1742,15 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
 
                 var cb = new CbObjModel
                 {
-                    WorldMatrix = worldMatrix,
+                    WorldMatrix = partWorld,
                     ViewProjMatrix = viewProjMatrix,
-                    NormalMatrix = normalMatrix,
+                    NormalMatrix = partNormal,
                     HalfWidth = halfScreenWidth,
                     HalfHeight = halfScreenHeight,
                     Opacity = opacity,
                     MinAlphaVal = alphaThreshold,
                     BaseColor = baseCol,
-                    MaterialParams = new Vector4(metallic, roughness, clearcoat, useEmissiveMap ? 1f : 0f),
+                    MaterialParams = new Vector4(metallic, roughness, clearcoat, (useEmissiveMap ? 1f : 0f) + (disableLighting ? 2f : 0f)),
                     EmissiveColor = emissive,
                     DetailParams = new Vector4(
                         normScale,
@@ -1549,11 +1838,16 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
                     }
                 }
 
-                ctx.DrawIndexed(part.IndexCount, part.IndexOffset, 0);
+                if (useInstancing)
+                    ctx.DrawIndexedInstanced(part.IndexCount, instanceCount, part.IndexOffset, 0, 0);
+                else
+                    ctx.DrawIndexed(part.IndexCount, part.IndexOffset, 0);
             }
         }
         finally
         {
+            if (useInstancing)
+                ctx.VSSetShaderResource(12, null!);
             ctx.GSSetShader(null);
             ctx.PSSetShaderResource(1, null!);
             ctx.PSSetShaderResource(6, null!);
@@ -1567,6 +1861,26 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
                 prevRs.Dispose();
             }
         }
+    }
+
+    private static void ResolvePartMatrices(
+        in ObjPartRenderInfo part,
+        in Matrix4x4 worldMatrix,
+        in Matrix4x4 normalMatrix,
+        out Matrix4x4 partWorld,
+        out Matrix4x4 partNormal)
+    {
+        if (!part.HasPartTransform)
+        {
+            partWorld = worldMatrix;
+            partNormal = normalMatrix;
+            return;
+        }
+
+        partWorld = part.PartLocalTransform * worldMatrix;
+        partNormal = Matrix4x4.Invert(partWorld, out var inv)
+            ? Matrix4x4.Transpose(inv)
+            : normalMatrix;
     }
 
     private static ID3D11ShaderResourceView? ShadingSrvIfValid(ID3D11ShaderResourceView? srv, IntPtr devicePtr)
@@ -1587,6 +1901,7 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
     private void ReleaseResources()
     {
         _vs?.Dispose(); _vs = null;
+        _vsInstanced?.Dispose(); _vsInstanced = null;
         _gsWireframe?.Dispose(); _gsWireframe = null;
         _psOpaque?.Dispose(); _psOpaque = null;
         _psSemiTrans?.Dispose(); _psSemiTrans = null;
@@ -1609,7 +1924,9 @@ float4 PS_Obj_Transmissive(PSInput input) : SV_Target
         _cbOutline?.Dispose(); _cbOutline = null;
         _vsSil?.Dispose(); _vsSil = null;
         _psSil?.Dispose(); _psSil = null;
+        _psWire?.Dispose(); _psWire = null;
         _cbSil?.Dispose(); _cbSil = null;
+        _rasterizerWireframeCullNone?.Dispose(); _rasterizerWireframeCullNone = null;
         _whiteSrv?.Dispose(); _whiteSrv = null;
         _whiteTexture?.Dispose(); _whiteTexture = null;
         _flatNormalSrv?.Dispose(); _flatNormalSrv = null;

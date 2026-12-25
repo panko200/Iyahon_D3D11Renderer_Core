@@ -89,12 +89,12 @@ internal sealed class D3DOutlineVideoEffect : VideoEffectBase
     [AnimationSlider("F1", "%", 0, 100)]
     public Animation Opacity { get; } = new Animation(100.0, 0, 100);
 
-    [Display(GroupName = "縁取り", Name = "ぼかし", Description = "スクリーンスペース方式時の輪郭エッジの柔らかさです。")]
+    [Display(GroupName = "縁取り", Name = "ぼかし", Description = "ガウスぼかしで輪郭を柔らかくします。自動モードで3Dモデルに適用した場合、0より大きくすると自動でスクリーンスペース方式に切り替わります。")]
     [ShowPropertyEditorWhen(nameof(Mode), D3DOutlineMode.Auto | D3DOutlineMode.ScreenSpace)]
-    [AnimationSlider("F1", "", 0, 20)]
+    [AnimationSlider("F1", "px", 0, 50)]
     public Animation Blur { get; } = new Animation(0.0, 0, 100);
 
-    [Display(GroupName = "縁取り", Name = "精度 (サンプル数)", Description = "スクリーンスペース方式の方向サンプル数です。")]
+    [Display(GroupName = "縁取り", Name = "精度", Description = "スクリーンスペース方式の方向サンプル数です。")]
     [ShowPropertyEditorWhen(nameof(Mode), D3DOutlineMode.Auto | D3DOutlineMode.ScreenSpace)]
     [AnimationSlider("F0", "", 8, 64)]
     public Animation Quality { get; } = new Animation(16.0, 8, 64);
@@ -113,7 +113,7 @@ internal sealed class D3DOutlineVideoEffect : VideoEffectBase
     [AnimationSlider("F4", "", -0.01, 0.05)]
     public Animation DepthBias { get; } = new Animation(0.0005, -0.05, 0.05);
 
-    [Display(GroupName = "3D詳細", Name = "スムーズ法線を使用", Description = "同位置の頂点法線を平均化して角割れのない滑らかな3D輪郭を作ります。")]
+    [Display(GroupName = "3D詳細", Name = "スムーズ法線", Description = "同位置の頂点法線を平均化して角割れのない滑らかな3D輪郭を作ります。")]
     [ShowPropertyEditorWhen(nameof(Mode), D3DOutlineMode.Auto | D3DOutlineMode.InvertedHull3D)]
     [ToggleSlider]
     public bool SmoothNormals

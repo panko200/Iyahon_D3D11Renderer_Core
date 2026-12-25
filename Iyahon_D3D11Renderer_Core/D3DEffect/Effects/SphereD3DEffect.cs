@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Iyahon_D3D11Renderer_Core.D3DEffect;
+using Iyahon_D3D11Renderer_Core.D3DEffect.MeshDeform;
 using Iyahon_D3D11Renderer_Core.Lighting;
+using Iyahon_D3D11Renderer_Core.Viewport3D.Modifiers;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -15,7 +17,8 @@ namespace Iyahon_D3D11Renderer_Core.D3DEffect.Effects;
 /// 球エフェクト。
 /// 入力テクスチャを球体にマッピングして描画する。
 /// </summary>
-public sealed class SphereD3DEffect : IOitCapableD3DEffect
+public sealed class SphereD3DEffect
+    : IOitCapableD3DEffect, ILatticeDeformableD3DEffect, IModifierDeformableD3DEffect, IEffectLocalBoundsProvider
 {
     public string Name => "球";
     public string Category => "3Dオブジェクト";
@@ -23,6 +26,8 @@ public sealed class SphereD3DEffect : IOitCapableD3DEffect
     // ── エフェクト固有パラメータ ──
     public float DepthScale { get; set; } = 1f;
     public float LightIntensity { get; set; } = 0.5f;
+    public Lattice3DData? Lattice { get; set; }
+    public string? ModifierStackJson { get; set; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SphereVertex
@@ -65,11 +70,31 @@ public sealed class SphereD3DEffect : IOitCapableD3DEffect
     private ID3D11PixelShader? _psDepthOnly;
     private ID3D11InputLayout? _inputLayout;
     private ID3D11Buffer? _vertexBuffer;
+    private ID3D11Buffer? _latticeVb;
+    private SphereVertex[] _baseVerts = Array.Empty<SphereVertex>();
+    private SphereVertex[] _deformedVerts = Array.Empty<SphereVertex>();
     private ID3D11Buffer? _indexBuffer;
     private ID3D11Buffer? _cbBuffer;
     private ID3D11SamplerState? _sampler;
     private ID3D11SamplerState? _detailSampler;
     private int _indexCount;
+    private readonly D3DEffectMeshRenderer _meshRenderer = new();
+    private string _lastCheckedJson = string.Empty;
+    private bool _lastHasMods;
+    private bool _usedModThisFrame;
+
+    public bool TryGetDeformedLocalBounds(out Vector3 min, out Vector3 max)
+    {
+        if (_usedModThisFrame && _meshRenderer.HasLastLocalBounds)
+        {
+            min = _meshRenderer.LastLocalBoundsMin;
+            max = _meshRenderer.LastLocalBoundsMax;
+            return true;
+        }
+        min = default;
+        max = default;
+        return false;
+    }
 
     private const int Stacks = 32;
     private const int Slices = 32;
@@ -153,28 +178,31 @@ float4 ApplySphereLighting(
     float a = c.a;
     float3 straightSrgb = (a > 1e-5) ? (c.rgb / a) : float3(0.0, 0.0, 0.0);
     float3 albedoLinear = SrgbToLinearUnclamped(straightSrgb) * TintColor.rgb;
+    bool isUnlit = (MaterialParams.w < -0.5);
     float roughness = (MaterialParams.w > 0.5) ? MaterialParams.y : clamp(DefaultRoughness * 0.85, 0.15, 0.90);
     float metallic = (MaterialParams.w > 0.5) ? MaterialParams.x : 0.0;
     float clearcoat = (MaterialParams.w > 0.5) ? MaterialParams.z : 0.0;
 
     float2 dUv = input.UV * max(DetailParams.w, 0.001);
     float3 n = normalize(input.Norm);
-    if (DetailParams.y > 0.5)
+    if (!isUnlit && DetailParams.y > 0.5)
     {
         n = PerturbNormalCotangent(n, input.WorldPos, dUv, gNormalMap.SampleLevel(gDetailSampler, dUv, 0), DetailParams.x);
     }
-    if (DetailParams.z > 0.5)
+    if (!isUnlit && DetailParams.z > 0.5)
     {
         ApplyRoughMetalSample(gRoughMetal.SampleLevel(gDetailSampler, dUv, 0), DetailParams.z, roughness, metallic);
     }
 
     float3 litLinear;
-    if (UseSimpleLight > 0.5)
+    if (isUnlit)
+        litLinear = albedoLinear;
+    else if (UseSimpleLight > 0.5)
         litLinear = CalcSimpleLgtPbrEx(albedoLinear, n, input.WorldPos, metallic, roughness, clearcoat, LightIntensity);
     else
         litLinear = CalcDynamicLgtPbrEx(albedoLinear, n, input.WorldPos, input.Pos.xy, metallic, roughness, clearcoat);
 
-    if (EmissiveColor.w > 0.0)
+    if (EmissiveColor.w > 0.0 && (isUnlit || WbParams0.x < 0.5 || WbParams0.z < 0.5))
         litLinear += EmissiveColor.rgb * EmissiveColor.w;
 
     outAlbedoLin = albedoLinear;
@@ -360,6 +388,8 @@ void PS_Sphere_DepthOnly(PSInput input)
 
         var vertArray = vertices.ToArray();
         var idxArray = indices.ToArray();
+        _baseVerts = vertArray;
+        _deformedVerts = new SphereVertex[vertArray.Length];
 
         int vertStride = Marshal.SizeOf<SphereVertex>();
         fixed (SphereVertex* pv = vertArray)
@@ -381,6 +411,31 @@ void PS_Sphere_DepthOnly(PSInput input)
                        ID3D11ShaderResourceView inputSrv,
                        D3DRenderContext renderContext)
     {
+        if (D3DEffectMeshRenderer.HasEnabledModifiersCached(
+                ModifierStackJson, ref _lastCheckedJson, ref _lastHasMods) &&
+            MeshModifierStack.TryDeserialize(ModifierStackJson, out var modStack))
+        {
+            _usedModThisFrame = true;
+            float texW = MathF.Max(1f, renderContext.TextureWidth);
+            float texH = MathF.Max(1f, renderContext.TextureHeight);
+            float sphereDepthZ = MathF.Min(texW, texH) * DepthScale;
+            Vector3 mirrorOrigin = D3DEffectMeshRenderer.ComputeEffectMirrorOrigin(
+                texW, texH, sphereDepthZ, renderContext.BoundsCenter, renderContext.CenterPoint3D);
+            string cacheKey = $"SPH:{(int)texW}x{(int)texH}:{DepthScale:G5}:{ModifierStackJson}:{mirrorOrigin.X:G5},{mirrorOrigin.Y:G5},{mirrorOrigin.Z:G5}";
+            if (!_meshRenderer.IsMeshCached(cacheKey))
+            {
+                var baseMesh = D3DEffectMeshRenderer.BuildSphereMesh(texW, texH, DepthScale, stacks: 24, slices: 32);
+                MeshModifierStack.ApplyMirrorOrigin(modStack, mirrorOrigin);
+                var evaluated = MeshModifierEvaluator.Evaluate(baseMesh, modStack);
+                _meshRenderer.UpdateFromEditableMesh(device, ctx, evaluated, texW, texH, cacheKey);
+            }
+            _meshRenderer.DrawAll(
+                ctx, inputSrv, renderContext,
+                renderContext.AlphaThreshold, LightIntensity, 0f, Vector4.One);
+            return;
+        }
+        _usedModThisFrame = false;
+
         if (!_initialized || _vs == null || _psOpaque == null) return;
 
         float sphereRadius = MathF.Min(renderContext.TextureWidth, renderContext.TextureHeight);
@@ -434,9 +489,11 @@ void PS_Sphere_DepthOnly(PSInput input)
             TexWidth = renderContext.TextureWidth,
             TexHeight = renderContext.TextureHeight,
             AlphaMax = alphaMax,
-            MaterialParams = hasMat
-                ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, 1f)
-                : Vector4.Zero,
+            MaterialParams = renderContext.DisableLighting
+                ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, -1f)
+                : (hasMat
+                    ? new Vector4(mat.Metallic, mat.Roughness, mat.Clearcoat, 1f)
+                    : Vector4.Zero),
             TintColor = hasMat ? mat.TintColor : Vector4.One,
             EmissiveColor = hasMat ? mat.EmissiveColor : Vector4.Zero,
             DetailParams = hasMat
@@ -449,8 +506,18 @@ void PS_Sphere_DepthOnly(PSInput input)
         };
         ctx.UpdateSubresource(in cb, _cbBuffer!);
 
+        bool useLattice = Lattice is { } lat && Lattice3DSolver.HasAnyNonZeroOffset(in lat);
         ctx.IASetInputLayout(_inputLayout);
-        ctx.IASetVertexBuffer(0, _vertexBuffer!, Marshal.SizeOf<SphereVertex>(), 0);
+        if (useLattice)
+        {
+            var latVal = Lattice!.Value;
+            EnsureAndUpdateLatticeSphere(ctx, device, in latVal, MathF.Max(1f, renderContext.TextureWidth), MathF.Max(1f, renderContext.TextureHeight), safeDepthZ);
+            ctx.IASetVertexBuffer(0, _latticeVb!, Marshal.SizeOf<SphereVertex>(), 0);
+        }
+        else
+        {
+            ctx.IASetVertexBuffer(0, _vertexBuffer!, Marshal.SizeOf<SphereVertex>(), 0);
+        }
         ctx.IASetIndexBuffer(_indexBuffer!, Format.R16_UInt, 0);
         ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
 
@@ -470,8 +537,85 @@ void PS_Sphere_DepthOnly(PSInput input)
         ctx.PSSetShaderResource(6, null!);
     }
 
+    private unsafe void EnsureAndUpdateLatticeSphere(
+        ID3D11DeviceContext ctx,
+        ID3D11Device device,
+        in Lattice3DData lat,
+        float texW,
+        float texH,
+        float safeDepthZ)
+    {
+        if (_baseVerts.Length == 0) return;
+        int stride = Marshal.SizeOf<SphereVertex>();
+        if (_latticeVb == null)
+        {
+            _latticeVb = device.CreateBuffer(new BufferDescription(
+                stride * _baseVerts.Length, BindFlags.VertexBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write));
+        }
+
+        for (int i = 0; i < _baseVerts.Length; i++)
+        {
+            var bv = _baseVerts[i];
+            Vector3 d = Lattice3DSolver.EvaluateDisplacementFraction(in lat, bv.Position.X + 0.5f, bv.Position.Y + 0.5f, bv.Position.Z + 0.5f);
+            _deformedVerts[i] = new SphereVertex
+            {
+                Position = bv.Position + d,
+                TexCoord = bv.TexCoord,
+                Normal = bv.Normal,
+            };
+        }
+
+        int row = Slices + 1;
+        float absDepth = MathF.Max(1f, MathF.Abs(safeDepthZ));
+        for (int stack = 0; stack <= Stacks; stack++)
+        {
+            int sPrev = Math.Max(0, stack - 1);
+            int sNext = Math.Min(Stacks, stack + 1);
+            for (int slice = 0; slice <= Slices; slice++)
+            {
+                int idx = stack * row + slice;
+                if (stack == 0 || stack == Stacks)
+                {
+                    _deformedVerts[idx].Normal = _baseVerts[idx].Normal;
+                    continue;
+                }
+                int lSlice = slice == 0 ? Slices - 1 : slice - 1;
+                int rSlice = slice == Slices ? 1 : slice + 1;
+                Vector3 pL = _deformedVerts[stack * row + lSlice].Position;
+                Vector3 pR = _deformedVerts[stack * row + rSlice].Position;
+                Vector3 pU = _deformedVerts[sPrev * row + slice].Position;
+                Vector3 pD = _deformedVerts[sNext * row + slice].Position;
+
+                Vector3 dTheta = new((pR.X - pL.X) * texW, (pR.Y - pL.Y) * texH, (pR.Z - pL.Z) * safeDepthZ);
+                Vector3 dPhi = new((pD.X - pU.X) * texW, (pD.Y - pU.Y) * texH, (pD.Z - pU.Z) * safeDepthZ);
+                Vector3 nPix = Vector3.Cross(dTheta, dPhi);
+                if (nPix.LengthSquared() > 1e-10f)
+                {
+                    Vector3 scaled = new(nPix.X * texW, nPix.Y * texH, nPix.Z * absDepth);
+                    _deformedVerts[idx].Normal = scaled.LengthSquared() > 1e-12f
+                        ? Vector3.Normalize(scaled)
+                        : _baseVerts[idx].Normal;
+                }
+            }
+        }
+
+        ctx.Map(_latticeVb!, 0, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None, out var mapped);
+        try
+        {
+            var src = MemoryMarshal.AsBytes(_deformedVerts.AsSpan());
+            var dst = new Span<byte>(mapped.DataPointer.ToPointer(), src.Length);
+            src.CopyTo(dst);
+        }
+        finally
+        {
+            ctx.Unmap(_latticeVb!, 0);
+        }
+    }
+
     public void Dispose()
     {
+        _meshRenderer.Dispose();
+        _usedModThisFrame = false;
         _vs?.Dispose(); _vs = null;
         _psOpaque?.Dispose(); _psOpaque = null;
         _psSemiTrans?.Dispose(); _psSemiTrans = null;
@@ -479,6 +623,7 @@ void PS_Sphere_DepthOnly(PSInput input)
         _psDepthOnly?.Dispose(); _psDepthOnly = null;
         _inputLayout?.Dispose(); _inputLayout = null;
         _vertexBuffer?.Dispose(); _vertexBuffer = null;
+        _latticeVb?.Dispose(); _latticeVb = null;
         _indexBuffer?.Dispose(); _indexBuffer = null;
         _cbBuffer?.Dispose(); _cbBuffer = null;
         _sampler?.Dispose(); _sampler = null;

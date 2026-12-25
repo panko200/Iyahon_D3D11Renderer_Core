@@ -16,6 +16,13 @@ using YukkuriMovieMaker.Project.Items;
 
 namespace Iyahon_D3D11Renderer_Core.Viewport3D.Modeling;
 
+internal enum EditOverlayDisplayMode
+{
+    Lightweight,
+    Lod,
+    All
+}
+
 internal enum ModalOpKind
 {
     None,
@@ -64,13 +71,17 @@ internal sealed class MeshEditSession : IDisposable
     private CachedGpuModel? _baseDonorModel;
     private CachedGpuModel? _transientGpuModel;
     private bool _meshGpuDirty = true;
+    private bool _meshTopologyOrVertsEdited;
     private bool _materialGpuDirty;
+    private int _meshWorldVersion;
     private string _cachedBaseFilePath = string.Empty;
     private IntPtr _cachedDevicePtr;
     private string _loadedFilePath = string.Empty;
     private D3DPrimitiveShapeKind? _loadedPrimitiveKind;
     private bool _reloadingSource;
     private string _lastSceneModKey = string.Empty;
+    private string _lastAnimatedModData = string.Empty;
+    private string _lastModTimeKey = string.Empty;
 
     public event Action? SourceModelReloaded;
     public bool IsInteractiveMaterialPreview { get; set; }
@@ -111,6 +122,33 @@ internal sealed class MeshEditSession : IDisposable
     private Vector2 _boxEndPx;
 
     private int _activeMaterialIndex;
+
+    private Vector3[]? _overlayWorldVerts;
+    private Vector3[]? _overlayEdgeVerts;
+    private Vector2[]? _overlayScreenPos;
+    private byte[]? _overlayInView;
+    private float[]? _overlayVertDepth;
+    private int[]? _edgeVertStamp;
+    private int _overlayFrameId;
+    private EditableMesh? _cachedWorldMesh;
+    private int _cachedWorldVersion = -1;
+    private int _cachedWorldVertCount = -1;
+    private Matrix4x4 _cachedWorldMatrix;
+    private byte[]? _overlayDotGrid;
+    private bool[]? _cachedFeatureEdges;
+    private EditableMesh? _featureEdgeMesh;
+    private int _featureEdgeVCount;
+    private int _featureEdgeECount;
+    private int _featureEdgeFCount;
+
+    public EditOverlayDisplayMode OverlayDisplayMode { get; set; } = EditOverlayDisplayMode.Lod;
+    public bool IsLargeMeshMode => Mesh.Faces.Count > 50_000 || Mesh.Vertices.Count > 50_000;
+
+    public bool IsShapeKeyEditMode { get; private set; }
+    public string? EditingShapeKeyName { get; private set; }
+    private Vector3[]? _shapeKeyBasePositions;
+    private int[]? _shapeKeyParsedToEditable;
+    private int _shapeKeySourceVertexCount;
 
     public bool IsActive => TargetParameter != null;
     public IVideoItem? TargetItem { get; private set; }
@@ -182,6 +220,7 @@ internal sealed class MeshEditSession : IDisposable
         IsInteractiveMaterialPreview = false;
 
         EditableMesh? loaded = null;
+        bool loadedFromEmbedded = false;
         bool createdNewEmpty = false;
 
         if (!string.IsNullOrWhiteSpace(param.EmbeddedMeshData) &&
@@ -190,10 +229,13 @@ internal sealed class MeshEditSession : IDisposable
             (emb.SourceFilePath == null || string.Equals(emb.SourceFilePath, _loadedFilePath, StringComparison.OrdinalIgnoreCase)))
         {
             loaded = emb;
+            loadedFromEmbedded = true;
         }
         else if (!string.IsNullOrWhiteSpace(_loadedFilePath))
         {
-            var parsed = ModelParserDispatcher.Parse(_loadedFilePath);
+            ParsedModel? parsed = null;
+            if (!ModelGpuCache.TryGetParsedModelOnly(_loadedFilePath, out parsed) || parsed == null)
+                parsed = ModelParserDispatcher.Parse(_loadedFilePath);
             if (parsed != null)
             {
                 loaded = EditableMesh.FromParsedModel(parsed);
@@ -215,7 +257,9 @@ internal sealed class MeshEditSession : IDisposable
         _lastSceneModKey = string.Empty;
         _lastModUndoTag = null;
         _activeMaterialIndex = 0;
-        InvalidateGpuCache();
+        _meshTopologyOrVertsEdited = loadedFromEmbedded || createdNewEmpty;
+        _meshWorldVersion++;
+        InvalidateGpuCache(geometryEdited: loadedFromEmbedded || createdNewEmpty);
         UpdateWorldTransform(snapshot, manipulator);
 
         if (createdNewEmpty)
@@ -227,6 +271,131 @@ internal sealed class MeshEditSession : IDisposable
             npc.PropertyChanged += OnTargetParameterPropertyChanged;
 
         return true;
+    }
+
+    public bool EnterShapeKeyEdit(
+        IVideoItem item,
+        ID3DModelTransformParameter param,
+        ViewportSceneSnapshot? snapshot,
+        ViewportManipulator? manipulator,
+        string shapeKeyName,
+        Model3D.ShapeKeys.ShapeKeyData? existingKey)
+    {
+        if (string.IsNullOrWhiteSpace(param.FilePath))
+            return false;
+        if (!ModelGpuCache.TryGetParsedModelOnly(param.FilePath, out var parsed) || parsed == null)
+            return false;
+
+        if (IsActive)
+            Exit(commitChanges: !IsShapeKeyEditMode);
+
+        var editable = EditableMesh.FromParsedModel(parsed, out int[] parsedToEditable);
+        editable.SourceFilePath = param.FilePath;
+
+        var basePositions = new Vector3[editable.Vertices.Count];
+        for (int i = 0; i < editable.Vertices.Count; i++)
+            basePositions[i] = editable.Vertices[i].Position;
+
+        if (existingKey != null && existingKey.HasDeltas)
+        {
+            var applied = new bool[editable.Vertices.Count];
+            for (int i = 0; i < existingKey.VertexIndices.Length; i++)
+            {
+                int pi = existingKey.VertexIndices[i];
+                if ((uint)pi >= (uint)parsedToEditable.Length) continue;
+                int ei = parsedToEditable[pi];
+                if ((uint)ei >= (uint)editable.Vertices.Count || applied[ei]) continue;
+                applied[ei] = true;
+                editable.Vertices[ei].Position += existingKey.PositionDeltas[i];
+            }
+            editable.RecalculateNormals();
+        }
+
+        TargetItem = item;
+        TargetParameter = param;
+        _loadedFilePath = param.FilePath;
+        _loadedPrimitiveKind = null;
+        _undoStack.Clear();
+        _redoStack.Clear();
+        Selection.Clear();
+        ResetTransientOpState();
+        IsInteractiveMaterialPreview = false;
+
+        IsShapeKeyEditMode = true;
+        EditingShapeKeyName = shapeKeyName;
+        _shapeKeyBasePositions = basePositions;
+        _shapeKeyParsedToEditable = parsedToEditable;
+        _shapeKeySourceVertexCount = parsed.Vertices.Length;
+
+        Mesh = editable;
+        Modifiers = new Modifiers.MeshModifierStack();
+        _lastSceneModKey = string.Empty;
+        _lastModUndoTag = null;
+        _activeMaterialIndex = 0;
+        InvalidateGpuCache();
+        UpdateWorldTransform(snapshot, manipulator);
+
+        if (param is System.ComponentModel.INotifyPropertyChanged npc)
+            npc.PropertyChanged += OnTargetParameterPropertyChanged;
+
+        return true;
+    }
+
+    public Model3D.ShapeKeys.ShapeKeyData? BuildEditedShapeKey()
+    {
+        if (!IsShapeKeyEditMode || string.IsNullOrWhiteSpace(EditingShapeKeyName) ||
+            _shapeKeyBasePositions == null || _shapeKeyParsedToEditable == null)
+            return null;
+
+        int eCount = Math.Min(Mesh.Vertices.Count, _shapeKeyBasePositions.Length);
+        var eDeltas = new Vector3[eCount];
+        bool anyMoved = false;
+        for (int i = 0; i < eCount; i++)
+        {
+            var d = Mesh.Vertices[i].Position - _shapeKeyBasePositions[i];
+            if (d.LengthSquared() > 1e-10f)
+            {
+                eDeltas[i] = d;
+                anyMoved = true;
+            }
+        }
+
+        if (!anyMoved)
+        {
+            return new Model3D.ShapeKeys.ShapeKeyData
+            {
+                Name = EditingShapeKeyName,
+                Category = Model3D.ShapeKeys.ShapeKeyData.Classify(EditingShapeKeyName, isCustom: true),
+                IsCustom = true,
+                SourceVertexCount = _shapeKeySourceVertexCount,
+                VertexIndices = Array.Empty<int>(),
+                PositionDeltas = Array.Empty<Vector3>(),
+            };
+        }
+
+        var idxList = new List<int>(256);
+        var delList = new List<Vector3>(256);
+        for (int pi = 0; pi < _shapeKeyParsedToEditable.Length; pi++)
+        {
+            int ei = _shapeKeyParsedToEditable[pi];
+            if ((uint)ei >= (uint)eCount) continue;
+            var d = eDeltas[ei];
+            if (d.LengthSquared() > 1e-10f)
+            {
+                idxList.Add(pi);
+                delList.Add(d);
+            }
+        }
+
+        return new Model3D.ShapeKeys.ShapeKeyData
+        {
+            Name = EditingShapeKeyName,
+            Category = Model3D.ShapeKeys.ShapeKeyData.Classify(EditingShapeKeyName, isCustom: true),
+            IsCustom = true,
+            SourceVertexCount = _shapeKeySourceVertexCount,
+            VertexIndices = idxList.ToArray(),
+            PositionDeltas = delList.ToArray(),
+        };
     }
 
     public void Exit(bool commitChanges = true)
@@ -242,10 +411,16 @@ internal sealed class MeshEditSession : IDisposable
         bool hadInteractive = IsInteractiveMaterialPreview;
         IsInteractiveMaterialPreview = false;
 
-        if (TargetParameter != null && ((commitChanges && _undoStack.Count > 0) || hadInteractive))
+        if (!IsShapeKeyEditMode && TargetParameter != null && ((commitChanges && _undoStack.Count > 0) || hadInteractive))
         {
             CommitToParameter();
         }
+
+        IsShapeKeyEditMode = false;
+        EditingShapeKeyName = null;
+        _shapeKeyBasePositions = null;
+        _shapeKeyParsedToEditable = null;
+        _shapeKeySourceVertexCount = 0;
 
         DisposeTransientGpu();
         _baseDonorModel = null;
@@ -253,6 +428,8 @@ internal sealed class MeshEditSession : IDisposable
         _loadedFilePath = string.Empty;
         _loadedPrimitiveKind = null;
         _lastSceneModKey = string.Empty;
+        _cachedFeatureEdges = null;
+        _featureEdgeMesh = null;
         Modifiers = new Modifiers.MeshModifierStack();
         _undoStack.Clear();
         _redoStack.Clear();
@@ -268,7 +445,9 @@ internal sealed class MeshEditSession : IDisposable
 
     public void CommitToParameter()
     {
-        if (TargetParameter == null) return;
+        if (TargetParameter == null || IsShapeKeyEditMode) return;
+        if (IsLargeMeshMode && (IsGizmoDragging || ActiveModalOp != ModalOpKind.None))
+            return;
         Mesh.SourceFilePath = TargetParameter.FilePath ?? string.Empty;
         TargetParameter.EmbeddedMeshData = Mesh.Serialize();
         TargetParameter.ModifierStackData = Modifiers.Serialize();
@@ -383,9 +562,16 @@ internal sealed class MeshEditSession : IDisposable
 
     #region GPU バッファ管理
 
-    public void InvalidateGpuCache()
+    public void InvalidateGpuCache(bool geometryEdited = true)
     {
         _meshGpuDirty = true;
+        if (geometryEdited)
+        {
+            _meshTopologyOrVertsEdited = true;
+            _meshWorldVersion++;
+        }
+        _cachedFeatureEdges = null;
+        _featureEdgeMesh = null;
     }
 
     public void InvalidateMaterialGpuCache()
@@ -404,10 +590,18 @@ internal sealed class MeshEditSession : IDisposable
         ID3D11DeviceContext ctx,
         Shading.ShaderEvalTime? evalTime,
         SceneModifierContext? sceneCtx,
-        int selfLayer)
+        int selfLayer,
+        string? animatedModifierStackData = null)
     {
         if (!IsActive) return null;
         SyncWithTargetSourceIfChanged();
+
+        string animMod = animatedModifierStackData ?? string.Empty;
+        if (!string.Equals(animMod, _lastAnimatedModData, StringComparison.Ordinal))
+        {
+            _lastAnimatedModData = animMod;
+            _meshGpuDirty = true;
+        }
 
         if (_cachedDevicePtr != device.NativePointer)
         {
@@ -430,12 +624,43 @@ internal sealed class MeshEditSession : IDisposable
             _meshGpuDirty = true;
         }
 
-        string sceneKey = (sceneCtx != null && Modifiers.HasSceneDependentEnabledModifiers)
-            ? sceneCtx.ComputeSceneTargetsCacheKey(Modifiers, selfLayer, ModelToWorld)
+        MeshModifierStack effectiveStack = Modifiers;
+        if (!string.IsNullOrWhiteSpace(animMod) &&
+            MeshModifierStack.TryDeserialize(animMod, out var animStack) &&
+            animStack.HasEnabledModifiers)
+        {
+            var merged = Modifiers.Clone();
+            for (int i = 0; i < animStack.Items.Count; i++)
+            {
+                var copy = animStack.Items[i].Clone();
+                copy.Id = Math.Max(1, merged.NextId++);
+                merged.Items.Add(copy);
+            }
+            effectiveStack = merged;
+        }
+
+        if (effectiveStack.HasSceneDependentEnabledModifiers)
+        {
+            sceneCtx ??= new SceneModifierContext();
+            sceneCtx.Device ??= device;
+            sceneCtx.DeviceContext ??= ctx;
+        }
+
+        string sceneKey = (sceneCtx != null && effectiveStack.HasSceneDependentEnabledModifiers)
+            ? sceneCtx.ComputeSceneTargetsCacheKey(effectiveStack, selfLayer, ModelToWorld)
             : string.Empty;
         if (!string.Equals(sceneKey, _lastSceneModKey, StringComparison.Ordinal))
         {
             _lastSceneModKey = sceneKey;
+            _meshGpuDirty = true;
+        }
+
+        string modTimeKey = (effectiveStack.HasTimeDependentEnabledModifiers && evalTime.HasValue)
+            ? $"{evalTime.Value.Frame}:{evalTime.Value.Length}:{evalTime.Value.Fps}"
+            : string.Empty;
+        if (!string.Equals(modTimeKey, _lastModTimeKey, StringComparison.Ordinal))
+        {
+            _lastModTimeKey = modTimeKey;
             _meshGpuDirty = true;
         }
 
@@ -472,11 +697,22 @@ internal sealed class MeshEditSession : IDisposable
             _meshGpuDirty = true;
         }
 
+        if (!_meshTopologyOrVertsEdited &&
+            !_materialGpuDirty &&
+            !effectiveStack.HasEnabledModifiers &&
+            !IsShapeKeyEditMode &&
+            _baseDonorModel != null &&
+            !_baseDonorModel.IsDisposed)
+        {
+            _meshGpuDirty = false;
+            return _baseDonorModel;
+        }
+
         if (_meshGpuDirty || _transientGpuModel == null || _transientGpuModel.IsDisposed)
         {
             DisposeTransientGpu();
-            EditableMesh meshForGpu = Modifiers.HasEnabledModifiers
-                ? MeshModifierEvaluator.Evaluate(Mesh, Modifiers, sceneCtx, selfLayer, ModelToWorld)
+            EditableMesh meshForGpu = effectiveStack.HasEnabledModifiers
+                ? MeshModifierEvaluator.Evaluate(Mesh, effectiveStack, sceneCtx, selfLayer, ModelToWorld, null, evalTime)
                 : Mesh;
             _transientGpuModel = ModelGpuCache.BuildTransientGpuModel(device, meshForGpu, _baseDonorModel, ctx, resOverride, evalTime);
             _meshGpuDirty = false;
@@ -2256,6 +2492,46 @@ internal sealed class MeshEditSession : IDisposable
         return count;
     }
 
+    public int SelectFacesByPartKey(string partKey)
+    {
+        if (!IsActive || string.IsNullOrWhiteSpace(partKey)) return 0;
+        Selection.Clear();
+        int partIdx = Mesh.FindPartIndex(partKey);
+        int count = 0;
+        for (int fi = 0; fi < Mesh.Faces.Count; fi++)
+        {
+            var face = Mesh.Faces[fi];
+            bool match;
+            if (partIdx >= 0 && Mesh.Parts.Count > 0)
+            {
+                match = face.PartIndex == partIdx;
+            }
+            else
+            {
+                int mi = Math.Clamp(face.MaterialIndex, 0, Math.Max(0, Mesh.Materials.Count - 1));
+                string mName = mi < Mesh.Materials.Count ? Mesh.Materials[mi].Name : string.Empty;
+                match = string.Equals(mName, partKey, StringComparison.Ordinal);
+            }
+            if (match)
+            {
+                Selection.Faces.Add(fi);
+                count++;
+            }
+        }
+        Selection.SyncFromFaces(Mesh);
+        return count;
+    }
+
+    public string? CreatePartFromSelectedFaces(string baseName = "パーツ")
+    {
+        if (!IsActive || Selection.Faces.Count == 0) return null;
+        PushUndo("選択面をパーツ化");
+        int newIdx = Mesh.AssignFacesToNewPart(Selection.Faces, baseName);
+        CommitToParameter();
+        InvalidateMaterialGpuCache();
+        return (uint)newIdx < (uint)Mesh.Parts.Count ? Mesh.Parts[newIdx].Name : null;
+    }
+
     public bool UpdateMaterial(int matIndex, Action<EditableMaterial> mutator, string? coalesceTag = null, bool pushUndo = true)
     {
         if (!IsActive || matIndex < 0 || matIndex >= Mesh.Materials.Count) return false;
@@ -2761,34 +3037,279 @@ internal sealed class MeshEditSession : IDisposable
             return p + dir * MathF.Max(0.25f, dist * factor);
         }
 
-        // キャッシュしたワールド座標を使うことで大モデルでも高速に構築する
-        var worldVerts = new Vector3[Mesh.Vertices.Count];
-        var edgeVerts = new Vector3[Mesh.Vertices.Count];
-        for (int i = 0; i < worldVerts.Length; i++)
+        // ワールド座標はメッシュ/行列変化時のみ再計算し、カメラ操作中は0msで再利用する
+        int vCount = Mesh.Vertices.Count;
+        if (_overlayWorldVerts == null || _overlayWorldVerts.Length < vCount)
+            _overlayWorldVerts = new Vector3[vCount];
+        if (_overlayEdgeVerts == null || _overlayEdgeVerts.Length < vCount)
+            _overlayEdgeVerts = new Vector3[vCount];
+        if (_edgeVertStamp == null || _edgeVertStamp.Length < vCount)
+            _edgeVertStamp = new int[vCount];
+
+        var worldVerts = _overlayWorldVerts;
+        var edgeVerts = _overlayEdgeVerts;
+        var edgeStamp = _edgeVertStamp;
+        var curWorld = ModelToWorld;
+
+        if (!ReferenceEquals(_cachedWorldMesh, Mesh) ||
+            _cachedWorldVersion != _meshWorldVersion ||
+            _cachedWorldVertCount != vCount ||
+            !MatricesNearlyEqual(in _cachedWorldMatrix, in curWorld))
         {
-            Vector3 wp = Vector3.Transform(Mesh.Vertices[i].Position, ModelToWorld);
-            worldVerts[i] = wp;
-            edgeVerts[i] = BiasTowardCam(wp, 0.0022f);
+            var verts = Mesh.Vertices;
+            for (int i = 0; i < vCount; i++)
+                worldVerts[i] = Vector3.Transform(verts[i].Position, curWorld);
+            _cachedWorldMesh = Mesh;
+            _cachedWorldVersion = _meshWorldVersion;
+            _cachedWorldVertCount = vCount;
+            _cachedWorldMatrix = curWorld;
         }
 
-        // 辺ワイヤーフレーム
-        for (int ei = 0; ei < Mesh.Edges.Count; ei++)
+        int frameId = ++_overlayFrameId;
+        Vector3 GetBiasedEdgeVert(int vi)
         {
-            var e = Mesh.Edges[ei];
-            if (e.V0 < 0 || e.V1 < 0 || e.V0 >= edgeVerts.Length || e.V1 >= edgeVerts.Length) continue;
-            bool isSel = Selection.Edges.Contains(ei);
-            ViewportOverlayBuilder.AddLine(wireLines, edgeVerts[e.V0], edgeVerts[e.V1], isSel ? colEdgeSelected : colEdgeNormal);
+            if (edgeStamp[vi] != frameId)
+            {
+                edgeStamp[vi] = frameId;
+                edgeVerts[vi] = BiasTowardCam(worldVerts[vi], 0.0022f);
+            }
+            return edgeVerts[vi];
+        }
+
+        int edgeCount = Mesh.Edges.Count;
+        int faceCount = Mesh.Faces.Count;
+        var displayMode = OverlayDisplayMode;
+        float fw = MathF.Max(1f, width);
+        float fh = MathF.Max(1f, height);
+        float aspect = MathF.Max(0.05f, fw / fh);
+        Matrix4x4 vp = default;
+        bool hasScreenProj = false;
+        float lodEmitDepth = float.MaxValue;
+
+        void EnsureScreenProjection()
+        {
+            if (hasScreenProj) return;
+            vp = camera.GetViewMatrix() * camera.GetProjectionMatrix(aspect);
+            ProjectVerticesToScreen(vCount, in vp, fw, fh);
+            hasScreenProj = true;
+        }
+
+        // 辺ワイヤーフレーム (表示モード: 全部 / 軽量[特徴辺] / LOD[カメラ前後深度カット+画面内])
+        if (displayMode == EditOverlayDisplayMode.All)
+        {
+            for (int ei = 0; ei < edgeCount; ei++)
+            {
+                var e = Mesh.Edges[ei];
+                if (e.V0 < 0 || e.V1 < 0 || e.V0 >= vCount || e.V1 >= vCount) continue;
+                bool isSel = Selection.Edges.Contains(ei);
+                ViewportOverlayBuilder.AddLine(wireLines, GetBiasedEdgeVert(e.V0), GetBiasedEdgeVert(e.V1), isSel ? colEdgeSelected : colEdgeNormal);
+            }
+        }
+        else if (displayMode == EditOverlayDisplayMode.Lightweight)
+        {
+            var feature = EnsureFeatureEdgeMask();
+            int featCount = 0;
+            for (int ei = 0; ei < feature.Length; ei++)
+                if (feature[ei]) featCount++;
+
+            if (edgeCount <= 20_000 && featCount < 2_000)
+            {
+                for (int ei = 0; ei < edgeCount; ei++)
+                {
+                    var e = Mesh.Edges[ei];
+                    if (e.V0 < 0 || e.V1 < 0 || e.V0 >= vCount || e.V1 >= vCount) continue;
+                    bool isSel = Selection.Edges.Contains(ei);
+                    ViewportOverlayBuilder.AddLine(wireLines, GetBiasedEdgeVert(e.V0), GetBiasedEdgeVert(e.V1), isSel ? colEdgeSelected : colEdgeNormal);
+                }
+            }
+            else if (featCount > 80_000)
+            {
+                vp = camera.GetViewMatrix() * camera.GetProjectionMatrix(aspect);
+                ProjectVerticesToScreenWithDepth(vCount, in vp, in camPos, in camFwd, fw, fh, out _, out _);
+                hasScreenProj = true;
+                var inView = _overlayInView!;
+                for (int ei = 0; ei < edgeCount; ei++)
+                {
+                    var e = Mesh.Edges[ei];
+                    if (e.V0 < 0 || e.V1 < 0 || e.V0 >= vCount || e.V1 >= vCount) continue;
+                    bool isSel = Selection.Edges.Contains(ei);
+                    if (!isSel && (!feature[ei] || (inView[e.V0] == 0 && inView[e.V1] == 0))) continue;
+                    ViewportOverlayBuilder.AddLine(wireLines, GetBiasedEdgeVert(e.V0), GetBiasedEdgeVert(e.V1), isSel ? colEdgeSelected : colEdgeNormal);
+                }
+            }
+            else
+            {
+                for (int ei = 0; ei < edgeCount; ei++)
+                {
+                    var e = Mesh.Edges[ei];
+                    if (e.V0 < 0 || e.V1 < 0 || e.V0 >= vCount || e.V1 >= vCount) continue;
+                    bool isSel = Selection.Edges.Contains(ei);
+                    if (!isSel && !feature[ei]) continue;
+                    ViewportOverlayBuilder.AddLine(wireLines, GetBiasedEdgeVert(e.V0), GetBiasedEdgeVert(e.V1), isSel ? colEdgeSelected : colEdgeNormal);
+                }
+            }
+        }
+        else // EditOverlayDisplayMode.Lod (距離カットLOD: EnsureFeatureEdgeMaskは呼ばない)
+        {
+            const int LodFullOnScreenLimit = 140_000;
+            const int LodLargeEdgeBudget = 45_000;
+
+            if (edgeCount <= LodFullOnScreenLimit)
+            {
+                EnsureScreenProjection();
+                var inView = _overlayInView!;
+                for (int ei = 0; ei < edgeCount; ei++)
+                {
+                    var e = Mesh.Edges[ei];
+                    if (e.V0 < 0 || e.V1 < 0 || e.V0 >= vCount || e.V1 >= vCount) continue;
+                    bool isSel = Selection.Edges.Contains(ei);
+                    if (!isSel && inView[e.V0] == 0 && inView[e.V1] == 0) continue;
+                    ViewportOverlayBuilder.AddLine(wireLines, GetBiasedEdgeVert(e.V0), GetBiasedEdgeVert(e.V1), isSel ? colEdgeSelected : colEdgeNormal);
+                }
+            }
+            else
+            {
+                vp = camera.GetViewMatrix() * camera.GetProjectionMatrix(aspect);
+                ProjectVerticesToScreenWithDepth(vCount, in vp, in camPos, in camFwd, fw, fh, out float minVisDepth, out float maxVisDepth);
+                hasScreenProj = true;
+                var inView = _overlayInView!;
+                var screenPos = _overlayScreenPos!;
+                var vertDepth = _overlayVertDepth!;
+
+                Span<float> bandD = stackalloc float[16];
+                Span<int> bandC = stackalloc int[16];
+                bandC.Clear();
+                if (minVisDepth <= maxVisDepth)
+                {
+                    if (maxVisDepth > minVisDepth * 1.05f)
+                    {
+                        float baseD = MathF.Max(minVisDepth, 0.1f);
+                        float ratio = maxVisDepth / baseD;
+                        for (int k = 0; k < 15; k++)
+                            bandD[k] = baseD * MathF.Pow(ratio, (k + 1) / 16f);
+                        bandD[15] = maxVisDepth + 1f;
+                    }
+                    else
+                    {
+                        float span = MathF.Max(maxVisDepth - minVisDepth, 1e-3f);
+                        for (int k = 0; k < 15; k++)
+                            bandD[k] = minVisDepth + span * ((k + 1) / 16f);
+                        bandD[15] = maxVisDepth + 1f;
+                    }
+                }
+                else
+                {
+                    bandD.Fill(float.MaxValue);
+                }
+
+                int totalNear = 0;
+                for (int ei = 0; ei < edgeCount; ei++)
+                {
+                    if (Selection.Edges.Contains(ei)) continue;
+                    var e = Mesh.Edges[ei];
+                    if (e.V0 < 0 || e.V1 < 0 || e.V0 >= vCount || e.V1 >= vCount) continue;
+                    bool v0In = inView[e.V0] != 0;
+                    bool v1In = inView[e.V1] != 0;
+                    if (!v0In && !v1In) continue;
+                    if (v0In && v1In && Vector2.DistanceSquared(screenPos[e.V0], screenPos[e.V1]) < 2.25f)
+                        continue;
+
+                    float eDepth = (v0In && v1In)
+                        ? MathF.Min(vertDepth[e.V0], vertDepth[e.V1])
+                        : (v0In ? vertDepth[e.V0] : vertDepth[e.V1]);
+                    totalNear++;
+                    for (int k = 0; k < 16; k++)
+                    {
+                        if (eDepth <= bandD[k] || k == 15)
+                        {
+                            bandC[k]++;
+                            break;
+                        }
+                    }
+                }
+
+                if (totalNear <= LodLargeEdgeBudget)
+                {
+                    lodEmitDepth = float.MaxValue;
+                }
+                else
+                {
+                    // Always include at least the first non-empty near band so foreground edges are never starved
+                    lodEmitDepth = bandD[0];
+                    int acc = 0;
+                    for (int bi = 0; bi < 16; bi++)
+                    {
+                        if (acc > 0 && acc + bandC[bi] > LodLargeEdgeBudget)
+                            break;
+                        acc += bandC[bi];
+                        lodEmitDepth = bandD[bi];
+                        if (acc >= LodLargeEdgeBudget)
+                            break;
+                    }
+                }
+
+                int emittedNear = 0;
+                for (int ei = 0; ei < edgeCount; ei++)
+                {
+                    var e = Mesh.Edges[ei];
+                    if (e.V0 < 0 || e.V1 < 0 || e.V0 >= vCount || e.V1 >= vCount) continue;
+                    bool isSel = Selection.Edges.Contains(ei);
+                    if (!isSel)
+                    {
+                        if (emittedNear >= LodLargeEdgeBudget) continue;
+                        bool v0In = inView[e.V0] != 0;
+                        bool v1In = inView[e.V1] != 0;
+                        if (!v0In && !v1In) continue;
+                        if (v0In && v1In && Vector2.DistanceSquared(screenPos[e.V0], screenPos[e.V1]) < 2.25f)
+                            continue;
+                        float eDepth = (v0In && v1In)
+                            ? MathF.Min(vertDepth[e.V0], vertDepth[e.V1])
+                            : (v0In ? vertDepth[e.V0] : vertDepth[e.V1]);
+                        if (eDepth > lodEmitDepth) continue;
+                        emittedNear++;
+                    }
+                    ViewportOverlayBuilder.AddLine(wireLines, GetBiasedEdgeVert(e.V0), GetBiasedEdgeVert(e.V1), isSel ? colEdgeSelected : colEdgeNormal);
+                }
+            }
+        }
+
+        // ドット間引き用スクリーン空間グリッド (LOD時のみ使用)
+        const int DotCellPx = 6;
+        int gridCols = Math.Max(1, (width + DotCellPx - 1) / DotCellPx);
+        int gridRows = Math.Max(1, (height + DotCellPx - 1) / DotCellPx);
+        byte[] PrepareDotGrid()
+        {
+            int needed = gridCols * gridRows;
+            if (_overlayDotGrid == null || _overlayDotGrid.Length < needed)
+                _overlayDotGrid = new byte[needed];
+            Array.Clear(_overlayDotGrid, 0, needed);
+            return _overlayDotGrid;
         }
 
         // 選択面の半透明ハイライト + 面選択モード時の面中心ドット
-        for (int fi = 0; fi < Mesh.Faces.Count; fi++)
+        bool showFaceDots = SelectMode == EditElementMode.Face;
+        bool useFaceGrid = displayMode == EditOverlayDisplayMode.Lod && showFaceDots && faceCount > 18_000;
+        bool allowUnselectedFaceDots = showFaceDots && (
+            displayMode == EditOverlayDisplayMode.All ||
+            (displayMode == EditOverlayDisplayMode.Lightweight && faceCount <= 10_000) ||
+            displayMode == EditOverlayDisplayMode.Lod);
+        byte[]? faceGrid = useFaceGrid ? PrepareDotGrid() : null;
+        if (displayMode == EditOverlayDisplayMode.Lod && showFaceDots)
+            EnsureScreenProjection();
+
+        const int MaxLodUnselectedDots = 6_000;
+        int emittedFaceDots = 0;
+        for (int fi = 0; fi < faceCount; fi++)
         {
+            bool isSel = Selection.Faces.Contains(fi);
+            bool drawDot = showFaceDots && (isSel || (allowUnselectedFaceDots && (displayMode != EditOverlayDisplayMode.Lod || emittedFaceDots < MaxLodUnselectedDots)));
+            if (!isSel && !drawDot) continue;
+
             var face = Mesh.Faces[fi];
             var vi = face.VertexIndices;
             int n = vi.Count;
             if (n < 3) continue;
 
-            bool isSel = Selection.Faces.Contains(fi);
             if (isSel)
             {
                 Vector3 p0 = BiasTowardCam(worldVerts[vi[0]], 0.0012f);
@@ -2803,24 +3324,92 @@ internal sealed class MeshEditSession : IDisposable
                 }
             }
 
-            if (SelectMode == EditElementMode.Face)
+            if (drawDot)
             {
                 Vector3 c = Vector3.Zero;
                 for (int k = 0; k < n; k++) c += worldVerts[vi[k]];
                 c /= n;
+                if (!isSel && displayMode == EditOverlayDisplayMode.Lod)
+                {
+                    if (lodEmitDepth < float.MaxValue && Vector3.Dot(c - camPos, camFwd) > lodEmitDepth)
+                        continue;
+                    Vector4 clip = Vector4.Transform(c, vp);
+                    if (clip.W <= 1e-4f) continue;
+                    float invW = 1f / clip.W;
+                    float ndcX = clip.X * invW;
+                    float ndcY = clip.Y * invW;
+                    float ndcZ = clip.Z * invW;
+                    if (ndcZ < -0.05f || ndcZ > 1.05f || MathF.Abs(ndcX) > 1.15f || MathF.Abs(ndcY) > 1.15f)
+                        continue;
+                    if (faceGrid != null)
+                    {
+                        int gx = (int)(((ndcX * 0.5f + 0.5f) * fw) / DotCellPx);
+                        int gy = (int)(((0.5f - ndcY * 0.5f) * fh) / DotCellPx);
+                        if ((uint)gx >= (uint)gridCols || (uint)gy >= (uint)gridRows) continue;
+                        int gIdx = gy * gridCols + gx;
+                        if (faceGrid[gIdx] != 0) continue;
+                        faceGrid[gIdx] = 1;
+                    }
+                    emittedFaceDots++;
+                }
                 float r = ComputeMarkerWorldSize(c, camera) * (isSel ? 1.25f : 0.85f);
                 AddBillboardQuad(fillTris, BiasTowardCam(c, 0.0040f), camRight, camUp, r, isSel ? colFaceDot : new Vector4(0.35f, 0.38f, 0.44f, 0.7f));
             }
         }
 
         // 頂点ドット (頂点選択モード、またはルーズ頂点がある場合)
-        if (SelectMode == EditElementMode.Vertex || Mesh.Faces.Count == 0)
+        if (SelectMode == EditElementMode.Vertex || faceCount == 0)
         {
-            for (int vi = 0; vi < worldVerts.Length; vi++)
+            bool allowUnselectedVertDots =
+                displayMode == EditOverlayDisplayMode.All ||
+                faceCount == 0 ||
+                (displayMode == EditOverlayDisplayMode.Lightweight && vCount <= 10_000) ||
+                displayMode == EditOverlayDisplayMode.Lod;
+
+            byte[]? vertGrid = null;
+            byte[]? inView = null;
+            Vector2[]? screenPos = null;
+            float[]? vertDepth = null;
+            if (displayMode == EditOverlayDisplayMode.Lod && allowUnselectedVertDots && faceCount > 0)
             {
-                Vector3 wp = worldVerts[vi];
+                EnsureScreenProjection();
+                inView = _overlayInView!;
+                screenPos = _overlayScreenPos!;
+                if (lodEmitDepth < float.MaxValue)
+                    vertDepth = _overlayVertDepth;
+                int visVerts = 0;
+                for (int vi = 0; vi < vCount; vi++)
+                    if (inView[vi] != 0) visVerts++;
+                if (visVerts > 18_000 || vertDepth != null)
+                    vertGrid = PrepareDotGrid();
+            }
+
+            int emittedVertDots = 0;
+            for (int vi = 0; vi < vCount; vi++)
+            {
                 bool isSel = Selection.Vertices.Contains(vi);
                 bool isAct = Selection.ActiveVertex == vi;
+                if (!isSel && !isAct)
+                {
+                    if (!allowUnselectedVertDots) continue;
+                    if (inView != null)
+                    {
+                        if (emittedVertDots >= MaxLodUnselectedDots) continue;
+                        if (inView[vi] == 0) continue;
+                        if (vertDepth != null && vertDepth[vi] > lodEmitDepth) continue;
+                        if (vertGrid != null && screenPos != null)
+                        {
+                            int gx = (int)(screenPos[vi].X / DotCellPx);
+                            int gy = (int)(screenPos[vi].Y / DotCellPx);
+                            if ((uint)gx >= (uint)gridCols || (uint)gy >= (uint)gridRows) continue;
+                            int gIdx = gy * gridCols + gx;
+                            if (vertGrid[gIdx] != 0) continue;
+                            vertGrid[gIdx] = 1;
+                        }
+                        emittedVertDots++;
+                    }
+                }
+                Vector3 wp = worldVerts[vi];
                 float r = ComputeMarkerWorldSize(wp, camera) * (isSel ? 1.45f : 0.95f);
                 Vector4 col = isAct ? colVertActive : (isSel ? colVertSelected : colVertNormal);
                 AddBillboardQuad(fillTris, BiasTowardCam(wp, 0.0040f), camRight, camUp, r, col);
@@ -2875,6 +3464,197 @@ internal sealed class MeshEditSession : IDisposable
                 new Vector3(x0, y1, 0.1f),
                 colMarquee);
         }
+    }
+
+    private static bool MatricesNearlyEqual(in Matrix4x4 a, in Matrix4x4 b)
+    {
+        const float eps = 1e-4f;
+        return MathF.Abs(a.M11 - b.M11) < eps && MathF.Abs(a.M12 - b.M12) < eps && MathF.Abs(a.M13 - b.M13) < eps &&
+               MathF.Abs(a.M21 - b.M21) < eps && MathF.Abs(a.M22 - b.M22) < eps && MathF.Abs(a.M23 - b.M23) < eps &&
+               MathF.Abs(a.M31 - b.M31) < eps && MathF.Abs(a.M32 - b.M32) < eps && MathF.Abs(a.M33 - b.M33) < eps &&
+               MathF.Abs(a.M41 - b.M41) < 1e-3f && MathF.Abs(a.M42 - b.M42) < 1e-3f && MathF.Abs(a.M43 - b.M43) < 1e-3f;
+    }
+
+    private void ProjectVerticesToScreenWithDepth(
+        int vCount,
+        in Matrix4x4 vp,
+        in Vector3 camPos,
+        in Vector3 camFwd,
+        float fw,
+        float fh,
+        out float minVisDepth,
+        out float maxVisDepth)
+    {
+        if (_overlayScreenPos == null || _overlayScreenPos.Length < vCount)
+            _overlayScreenPos = new Vector2[vCount];
+        if (_overlayInView == null || _overlayInView.Length < vCount)
+            _overlayInView = new byte[vCount];
+        if (_overlayVertDepth == null || _overlayVertDepth.Length < vCount)
+            _overlayVertDepth = new float[vCount];
+
+        var worldVerts = _overlayWorldVerts!;
+        var screenPos = _overlayScreenPos;
+        var inView = _overlayInView;
+        var vertDepth = _overlayVertDepth;
+        float minD = float.MaxValue;
+        float maxD = float.MinValue;
+        for (int i = 0; i < vCount; i++)
+        {
+            Vector3 wp = worldVerts[i];
+            float depth = Vector3.Dot(wp - camPos, camFwd);
+            if (depth <= 1e-4f)
+            {
+                inView[i] = 0;
+                continue;
+            }
+            Vector4 clip = Vector4.Transform(wp, vp);
+            if (clip.W <= 1e-4f)
+            {
+                inView[i] = 0;
+                continue;
+            }
+            float invW = 1f / clip.W;
+            float ndcX = clip.X * invW;
+            float ndcY = clip.Y * invW;
+            float ndcZ = clip.Z * invW;
+            if (ndcZ >= -0.05f && ndcZ <= 1.05f && MathF.Abs(ndcX) <= 1.12f && MathF.Abs(ndcY) <= 1.12f)
+            {
+                inView[i] = 1;
+                vertDepth[i] = depth;
+                screenPos[i] = new Vector2((ndcX * 0.5f + 0.5f) * fw, (0.5f - ndcY * 0.5f) * fh);
+                if (depth < minD) minD = depth;
+                if (depth > maxD) maxD = depth;
+            }
+            else
+            {
+                inView[i] = 0;
+            }
+        }
+        minVisDepth = minD;
+        maxVisDepth = maxD;
+    }
+
+    private void ProjectVerticesToScreen(int vCount, in Matrix4x4 vp, float fw, float fh)
+    {
+        if (_overlayScreenPos == null || _overlayScreenPos.Length < vCount)
+            _overlayScreenPos = new Vector2[vCount];
+        if (_overlayInView == null || _overlayInView.Length < vCount)
+            _overlayInView = new byte[vCount];
+
+        var worldVerts = _overlayWorldVerts!;
+        var screenPos = _overlayScreenPos;
+        var inView = _overlayInView;
+        for (int i = 0; i < vCount; i++)
+        {
+            Vector4 clip = Vector4.Transform(worldVerts[i], vp);
+            if (clip.W <= 1e-4f)
+            {
+                inView[i] = 0;
+                continue;
+            }
+            float invW = 1f / clip.W;
+            float ndcX = clip.X * invW;
+            float ndcY = clip.Y * invW;
+            float ndcZ = clip.Z * invW;
+            if (ndcZ >= -0.05f && ndcZ <= 1.05f && MathF.Abs(ndcX) <= 1.15f && MathF.Abs(ndcY) <= 1.15f)
+            {
+                inView[i] = 1;
+                screenPos[i] = new Vector2((ndcX * 0.5f + 0.5f) * fw, (0.5f - ndcY * 0.5f) * fh);
+            }
+            else
+            {
+                inView[i] = 0;
+            }
+        }
+    }
+
+    private bool[] EnsureFeatureEdgeMask()
+    {
+        int vCount = Mesh.Vertices.Count;
+        int eCount = Mesh.Edges.Count;
+        int fCount = Mesh.Faces.Count;
+        if (_cachedFeatureEdges != null &&
+            ReferenceEquals(_featureEdgeMesh, Mesh) &&
+            _featureEdgeVCount == vCount &&
+            _featureEdgeECount == eCount &&
+            _featureEdgeFCount == fCount)
+        {
+            return _cachedFeatureEdges;
+        }
+
+        var edgeMap = new Dictionary<(int, int), int>(eCount);
+        for (int ei = 0; ei < eCount; ei++)
+        {
+            var e = Mesh.Edges[ei];
+            if (e.V0 == e.V1 || e.V0 < 0 || e.V1 < 0 || e.V0 >= vCount || e.V1 >= vCount)
+                continue;
+            var key = e.V0 < e.V1 ? (e.V0, e.V1) : (e.V1, e.V0);
+            edgeMap.TryAdd(key, ei);
+        }
+
+        var incCount = new int[eCount];
+        var firstNorm = new Vector3[eCount];
+        var firstMat = new int[eCount];
+        var firstPart = new int[eCount];
+        var feature = new bool[eCount];
+        var verts = Mesh.Vertices;
+
+        for (int fi = 0; fi < fCount; fi++)
+        {
+            var face = Mesh.Faces[fi];
+            var vi = face.VertexIndices;
+            int n = vi.Count;
+            if (n < 3) continue;
+
+            int i0 = vi[0], i1 = vi[1], i2 = vi[2];
+            if ((uint)i0 >= (uint)vCount || (uint)i1 >= (uint)vCount || (uint)i2 >= (uint)vCount)
+                continue;
+
+            Vector3 fn = Vector3.Cross(verts[i1].Position - verts[i0].Position, verts[i2].Position - verts[i0].Position);
+            float fnLenSq = fn.LengthSquared();
+            if (fnLenSq > 1e-12f)
+                fn /= MathF.Sqrt(fnLenSq);
+            else
+                fn = Vector3.UnitY;
+
+            for (int k = 0; k < n; k++)
+            {
+                int a = vi[k];
+                int b = vi[(k + 1) % n];
+                if (a == b || (uint)a >= (uint)vCount || (uint)b >= (uint)vCount)
+                    continue;
+                var key = a < b ? (a, b) : (b, a);
+                if (!edgeMap.TryGetValue(key, out int ei)) continue;
+
+                int c = ++incCount[ei];
+                if (c == 1)
+                {
+                    firstNorm[ei] = fn;
+                    firstMat[ei] = face.MaterialIndex;
+                    firstPart[ei] = face.PartIndex;
+                }
+                else if (c > 2 ||
+                         firstMat[ei] != face.MaterialIndex ||
+                         firstPart[ei] != face.PartIndex ||
+                         Vector3.Dot(firstNorm[ei], fn) < 0.88f)
+                {
+                    feature[ei] = true;
+                }
+            }
+        }
+
+        for (int ei = 0; ei < eCount; ei++)
+        {
+            if (incCount[ei] != 2)
+                feature[ei] = true;
+        }
+
+        _cachedFeatureEdges = feature;
+        _featureEdgeMesh = Mesh;
+        _featureEdgeVCount = vCount;
+        _featureEdgeECount = eCount;
+        _featureEdgeFCount = fCount;
+        return feature;
     }
 
     private void DrawConstraintGuideLines(List<Viewport3DRenderer.OverlayVertex> topLines, ViewportCamera camera)
@@ -3000,6 +3780,12 @@ internal sealed class MeshEditSession : IDisposable
 
         return $"[編集: {modeLabel}] {matLabel} | 頂点:{Selection.Vertices.Count}/{Mesh.Vertices.Count} 辺:{Selection.Edges.Count}/{Mesh.Edges.Count} 面:{Selection.Faces.Count}/{Mesh.Faces.Count}"
              + (XRayEnabled ? " [透過ON]" : string.Empty)
+             + (OverlayDisplayMode switch
+             {
+                 EditOverlayDisplayMode.Lightweight => " [表示:軽量]",
+                 EditOverlayDisplayMode.All => " [表示:全部]",
+                 _ => IsLargeMeshMode ? " [表示:LOD]" : string.Empty
+             })
              + " | G:移動 R:回転 S:拡大 E:押出/頂点 F:面張 X:削除 Ctrl+R:ループカット Shift+A:追加 A:全選択 Tab:終了";
     }
 

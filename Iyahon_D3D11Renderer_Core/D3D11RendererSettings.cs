@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel.DataAnnotations;
 using System.Runtime.CompilerServices;
 using System.Windows;
+using System.Windows.Media;
 using YukkuriMovieMaker.Plugin;
 
 #nullable enable
@@ -146,8 +147,9 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
     private ShadowQuality shadowQuality = ShadowQuality.Medium;
     private ShadowCascadeCount shadowCascadeCount = ShadowCascadeCount.Three;
     private ShadowMemoryBudget shadowMemoryBudget = ShadowMemoryBudget.MB512;
-    private bool enableShadow = false;
-    private bool enableSoftShadow = false;
+    private bool enableShadow = true;
+    private bool enableSoftShadow = true;
+    private int shadowDefaultsMigrationVersion = 0;
     private double shadowSoftness = 1.0;
     private double ambientIntensity = 0.3;
 
@@ -184,11 +186,63 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
     private bool showSkybox = false;
     private double skyboxBlur = 0.0;
     private bool enableFog = false;
+    private Lighting.FogMode fogMode = Lighting.FogMode.Exponential;
+    private Lighting.VolumetricFogQuality volumetricFogQuality = Lighting.VolumetricFogQuality.Medium;
     private double fogDensity = 0.25;
     private double fogStart = 800.0;
     private double fogEnd = 4000.0;
     private bool enableGodRays = false;
     private double godRayIntensity = 0.60;
+
+    // ── レンダリングエンジン (EEVEE / Cycles) ──
+    private Cycles.RenderEngineMode renderEngine = Cycles.RenderEngineMode.Eevee;
+    private int cyclesPreviewSamples = 8;
+    private int cyclesRenderSamples = 64;
+    private int cyclesMaxBounces = 4;
+    private bool cyclesEnableDenoise = true;
+    private double cyclesClampIndirect = 10.0;
+    private Cycles.CyclesPreviewScale cyclesPreviewScale = Cycles.CyclesPreviewScale.Full;
+    private int cyclesMaxDiffuseBounces = 4;
+    private int cyclesMaxGlossyBounces = 4;
+    private int cyclesMaxTransmissionBounces = 8;
+    private int cyclesMaxTransparentBounces = 32;
+    private double cyclesFilterGlossy = 1.0;
+    private double cyclesNoiseThreshold = 0.015;
+    private bool cyclesTransparentGlass = false;
+    private Cycles.CyclesDenoiserMode cyclesDenoiserMode = Cycles.CyclesDenoiserMode.OidnAuto;
+    private string cyclesOidnDllPath = string.Empty;
+    private bool cyclesLockNoiseSeed = true;
+    private double cyclesTemporalStabilize = 0.45;
+    private bool cyclesEnableMotionBlur = false;
+    private double cyclesMotionBlurShutter = 0.5;
+    private Cycles.CyclesTraceBackendMode cyclesTraceBackendMode = Cycles.CyclesTraceBackendMode.AutoDxr;
+
+    // ── AI 動画ポーズ推定設定 (Phase 16) ──
+    private string poseAiModelDirectory = string.Empty;
+
+    // ── Workbench レンダリング設定 ──
+    private Workbench.WorkbenchLightingMode workbenchLighting = Workbench.WorkbenchLightingMode.Studio;
+    private Workbench.WorkbenchStudioPreset workbenchStudioPreset = Workbench.WorkbenchStudioPreset.Default;
+    private double workbenchStudioRotation = 0.0;
+    private bool workbenchEnableSpecular = true;
+    private Workbench.WorkbenchMatCapPreset workbenchMatCapPreset = Workbench.WorkbenchMatCapPreset.Clay;
+    private string workbenchMatCapPath = string.Empty;
+    private bool workbenchFlipMatCap = false;
+    private Workbench.WorkbenchColorMode workbenchColorMode = Workbench.WorkbenchColorMode.Texture;
+    private Color workbenchSingleColor = Color.FromRgb(220, 220, 220);
+    private bool workbenchEnableShadow = true;
+    private double workbenchShadowIntensity = 0.50;
+    private bool workbenchEnableCavity = true;
+    private Workbench.WorkbenchCavityType workbenchCavityType = Workbench.WorkbenchCavityType.Both;
+    private double workbenchCavityRidge = 0.80;
+    private double workbenchCavityValley = 0.90;
+    private bool workbenchEnableOutline = false;
+    private Color workbenchOutlineColor = Color.FromRgb(26, 26, 26);
+    private double workbenchOutlineThickness = 1.5;
+    private double workbenchXRayAlpha = 1.0;
+    private Workbench.WorkbenchBackgroundMode workbenchBackgroundMode = Workbench.WorkbenchBackgroundMode.Transparent;
+    private Color workbenchBackgroundColor = Color.FromRgb(56, 56, 56);
+
     private bool _suppressNotify;
 
     public TransparencyMode TransparencyMode
@@ -225,6 +279,12 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
     {
         get => shadowMemoryBudget;
         set => SetAndNotify(ref shadowMemoryBudget, value);
+    }
+
+    public int ShadowDefaultsMigrationVersion
+    {
+        get => shadowDefaultsMigrationVersion;
+        set => Set(ref shadowDefaultsMigrationVersion, value);
     }
 
     public bool EnableShadow
@@ -433,6 +493,18 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
         set => SetAndNotify(ref enableFog, value);
     }
 
+    public Lighting.FogMode FogMode
+    {
+        get => fogMode;
+        set => SetAndNotify(ref fogMode, value);
+    }
+
+    public Lighting.VolumetricFogQuality VolumetricFogQuality
+    {
+        get => volumetricFogQuality;
+        set => SetAndNotify(ref volumetricFogQuality, value);
+    }
+
     public double FogDensity
     {
         get => fogDensity;
@@ -463,6 +535,296 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
         set => SetAndNotify(ref godRayIntensity, Math.Clamp(value, 0.0, 3.0));
     }
 
+    public Cycles.RenderEngineMode RenderEngine
+    {
+        get => renderEngine;
+        set => SetAndNotify(ref renderEngine, value);
+    }
+
+    public int CyclesPreviewSamples
+    {
+        get => cyclesPreviewSamples;
+        set => SetAndNotify(ref cyclesPreviewSamples, Math.Clamp(value, 1, 512));
+    }
+
+    public int CyclesRenderSamples
+    {
+        get => cyclesRenderSamples;
+        set => SetAndNotify(ref cyclesRenderSamples, Math.Clamp(value, 1, 1024));
+    }
+
+    public int CyclesMaxBounces
+    {
+        get => cyclesMaxBounces;
+        set => SetAndNotify(ref cyclesMaxBounces, Math.Clamp(value, 1, 12));
+    }
+
+    public bool CyclesEnableDenoise
+    {
+        get => cyclesEnableDenoise;
+        set => SetAndNotify(ref cyclesEnableDenoise, value);
+    }
+
+    public double CyclesClampIndirect
+    {
+        get => cyclesClampIndirect;
+        set => SetAndNotify(ref cyclesClampIndirect, Math.Clamp(value, 0.0, 100.0));
+    }
+
+    public Cycles.CyclesPreviewScale CyclesPreviewScale
+    {
+        get => cyclesPreviewScale;
+        set => SetAndNotify(ref cyclesPreviewScale, value);
+    }
+
+    public int CyclesMaxDiffuseBounces
+    {
+        get => cyclesMaxDiffuseBounces;
+        set => SetAndNotify(ref cyclesMaxDiffuseBounces, Math.Clamp(value, 0, 12));
+    }
+
+    public int CyclesMaxGlossyBounces
+    {
+        get => cyclesMaxGlossyBounces;
+        set => SetAndNotify(ref cyclesMaxGlossyBounces, Math.Clamp(value, 0, 12));
+    }
+
+    public int CyclesMaxTransmissionBounces
+    {
+        get => cyclesMaxTransmissionBounces;
+        set => SetAndNotify(ref cyclesMaxTransmissionBounces, Math.Clamp(value, 0, 16));
+    }
+
+    public int CyclesMaxTransparentBounces
+    {
+        get => cyclesMaxTransparentBounces;
+        set => SetAndNotify(ref cyclesMaxTransparentBounces, Math.Clamp(value, 1, 128));
+    }
+
+    public double CyclesFilterGlossy
+    {
+        get => cyclesFilterGlossy;
+        set => SetAndNotify(ref cyclesFilterGlossy, Math.Clamp(value, 0.0, 10.0));
+    }
+
+    public double CyclesNoiseThreshold
+    {
+        get => cyclesNoiseThreshold;
+        set => SetAndNotify(ref cyclesNoiseThreshold, Math.Clamp(value, 0.0, 0.2));
+    }
+
+    public bool CyclesTransparentGlass
+    {
+        get => cyclesTransparentGlass;
+        set => SetAndNotify(ref cyclesTransparentGlass, value);
+    }
+
+    public Cycles.CyclesDenoiserMode CyclesDenoiserMode
+    {
+        get => cyclesDenoiserMode;
+        set => SetAndNotify(ref cyclesDenoiserMode, value);
+    }
+
+    public string CyclesOidnDllPath
+    {
+        get => cyclesOidnDllPath;
+        set
+        {
+            if (Set(ref cyclesOidnDllPath, value ?? string.Empty))
+            {
+                OnPropertyChanged(nameof(OidnStatusText));
+                if (!_suppressNotify) NotifyTimelineChanged();
+            }
+        }
+    }
+
+    public string OidnStatusText => Cycles.OidnBridge.GetStatusMessage(cyclesOidnDllPath);
+    public string DxrStatusText => Cycles.Dxr.D3D12DxrTraceBackend.GetStatusMessage();
+
+    public string PoseAiModelDirectory
+    {
+        get => poseAiModelDirectory;
+        set
+        {
+            if (Set(ref poseAiModelDirectory, value ?? string.Empty))
+                OnPropertyChanged(nameof(PoseAiStatusText));
+        }
+    }
+
+    public string PoseAiStatusText => Model3D.Rigging.VideoPose.PoseModelManager.BuildStatusSummary(poseAiModelDirectory);
+
+    public void RefreshPoseAiStatus()
+    {
+        OnPropertyChanged(nameof(PoseAiStatusText));
+    }
+
+    public Cycles.CyclesTraceBackendMode CyclesTraceBackendMode
+    {
+        get => cyclesTraceBackendMode;
+        set
+        {
+            if (SetAndNotifyBool(ref cyclesTraceBackendMode, value))
+                OnPropertyChanged(nameof(DxrStatusText));
+        }
+    }
+
+    public void RefreshOidnStatus()
+    {
+        OnPropertyChanged(nameof(OidnStatusText));
+        OnPropertyChanged(nameof(DxrStatusText));
+        NotifyTimelineChanged();
+    }
+
+    public bool CyclesLockNoiseSeed
+    {
+        get => cyclesLockNoiseSeed;
+        set => SetAndNotify(ref cyclesLockNoiseSeed, value);
+    }
+
+    public double CyclesTemporalStabilize
+    {
+        get => cyclesTemporalStabilize;
+        set => SetAndNotify(ref cyclesTemporalStabilize, Math.Clamp(value, 0.0, 0.90));
+    }
+
+    public bool CyclesEnableMotionBlur
+    {
+        get => cyclesEnableMotionBlur;
+        set => SetAndNotify(ref cyclesEnableMotionBlur, value);
+    }
+
+    public double CyclesMotionBlurShutter
+    {
+        get => cyclesMotionBlurShutter;
+        set => SetAndNotify(ref cyclesMotionBlurShutter, Math.Clamp(value, 0.0, 1.0));
+    }
+
+    public Workbench.WorkbenchLightingMode WorkbenchLighting
+    {
+        get => workbenchLighting;
+        set => SetAndNotify(ref workbenchLighting, value);
+    }
+
+    public Workbench.WorkbenchStudioPreset WorkbenchStudioPreset
+    {
+        get => workbenchStudioPreset;
+        set => SetAndNotify(ref workbenchStudioPreset, value);
+    }
+
+    public double WorkbenchStudioRotation
+    {
+        get => workbenchStudioRotation;
+        set => SetAndNotify(ref workbenchStudioRotation, Math.Clamp(value, 0.0, 360.0));
+    }
+
+    public bool WorkbenchEnableSpecular
+    {
+        get => workbenchEnableSpecular;
+        set => SetAndNotify(ref workbenchEnableSpecular, value);
+    }
+
+    public Workbench.WorkbenchMatCapPreset WorkbenchMatCapPreset
+    {
+        get => workbenchMatCapPreset;
+        set => SetAndNotify(ref workbenchMatCapPreset, value);
+    }
+
+    public string WorkbenchMatCapPath
+    {
+        get => workbenchMatCapPath;
+        set => SetAndNotify(ref workbenchMatCapPath, value ?? string.Empty);
+    }
+
+    public bool WorkbenchFlipMatCap
+    {
+        get => workbenchFlipMatCap;
+        set => SetAndNotify(ref workbenchFlipMatCap, value);
+    }
+
+    public Workbench.WorkbenchColorMode WorkbenchColorMode
+    {
+        get => workbenchColorMode;
+        set => SetAndNotify(ref workbenchColorMode, value);
+    }
+
+    public Color WorkbenchSingleColor
+    {
+        get => workbenchSingleColor;
+        set => SetAndNotify(ref workbenchSingleColor, value);
+    }
+
+    public bool WorkbenchEnableShadow
+    {
+        get => workbenchEnableShadow;
+        set => SetAndNotify(ref workbenchEnableShadow, value);
+    }
+
+    public double WorkbenchShadowIntensity
+    {
+        get => workbenchShadowIntensity;
+        set => SetAndNotify(ref workbenchShadowIntensity, Math.Clamp(value, 0.0, 1.0));
+    }
+
+    public bool WorkbenchEnableCavity
+    {
+        get => workbenchEnableCavity;
+        set => SetAndNotify(ref workbenchEnableCavity, value);
+    }
+
+    public Workbench.WorkbenchCavityType WorkbenchCavityType
+    {
+        get => workbenchCavityType;
+        set => SetAndNotify(ref workbenchCavityType, value);
+    }
+
+    public double WorkbenchCavityRidge
+    {
+        get => workbenchCavityRidge;
+        set => SetAndNotify(ref workbenchCavityRidge, Math.Clamp(value, 0.0, 2.5));
+    }
+
+    public double WorkbenchCavityValley
+    {
+        get => workbenchCavityValley;
+        set => SetAndNotify(ref workbenchCavityValley, Math.Clamp(value, 0.0, 2.5));
+    }
+
+    public bool WorkbenchEnableOutline
+    {
+        get => workbenchEnableOutline;
+        set => SetAndNotify(ref workbenchEnableOutline, value);
+    }
+
+    public Color WorkbenchOutlineColor
+    {
+        get => workbenchOutlineColor;
+        set => SetAndNotify(ref workbenchOutlineColor, value);
+    }
+
+    public double WorkbenchOutlineThickness
+    {
+        get => workbenchOutlineThickness;
+        set => SetAndNotify(ref workbenchOutlineThickness, Math.Clamp(value, 0.5, 100.0));
+    }
+
+    public double WorkbenchXRayAlpha
+    {
+        get => workbenchXRayAlpha;
+        set => SetAndNotify(ref workbenchXRayAlpha, Math.Clamp(value, 0.05, 1.0));
+    }
+
+    public Workbench.WorkbenchBackgroundMode WorkbenchBackgroundMode
+    {
+        get => workbenchBackgroundMode;
+        set => SetAndNotify(ref workbenchBackgroundMode, value);
+    }
+
+    public Color WorkbenchBackgroundColor
+    {
+        get => workbenchBackgroundColor;
+        set => SetAndNotify(ref workbenchBackgroundColor, value);
+    }
+
     public void ApplyQualityPreset(string presetName)
     {
         _suppressNotify = true;
@@ -473,6 +835,7 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
                 case "low":
                     ShadowResolution = ShadowResolution.Low;
                     ShadowQuality = ShadowQuality.Low;
+                    EnableShadow = false;
                     EnableSoftShadow = false;
                     EnableSsao = false;
                     EnableSsgi = false;
@@ -486,7 +849,8 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
                 case "standard":
                     ShadowResolution = ShadowResolution.Medium;
                     ShadowQuality = ShadowQuality.Medium;
-                    EnableSoftShadow = false;
+                    EnableShadow = true;
+                    EnableSoftShadow = true;
                     EnableSsao = true;
                     SsaoIntensity = 1.0;
                     EnableSsgi = false;
@@ -502,6 +866,7 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
                 case "high":
                     ShadowResolution = ShadowResolution.High;
                     ShadowQuality = ShadowQuality.High;
+                    EnableShadow = true;
                     EnableSoftShadow = true;
                     EnableSsao = true;
                     SsaoIntensity = 1.0;
@@ -521,6 +886,7 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
                 case "cinematic":
                     ShadowResolution = ShadowResolution.High;
                     ShadowQuality = ShadowQuality.Ultra;
+                    EnableShadow = true;
                     EnableSoftShadow = true;
                     EnableSsao = true;
                     SsaoIntensity = 1.15;
@@ -547,10 +913,21 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
 
     private void SetAndNotify<T>(ref T storage, T value, [CallerMemberName] string name = "")
     {
-        if (Set(ref storage, value, name) && !_suppressNotify)
+        bool changed = Set(ref storage, value, name);
+        if (changed && !_suppressNotify)
         {
             NotifyTimelineChanged();
         }
+    }
+
+    private bool SetAndNotifyBool<T>(ref T storage, T value, [CallerMemberName] string name = "")
+    {
+        if (Set(ref storage, value, name))
+        {
+            if (!_suppressNotify) NotifyTimelineChanged();
+            return true;
+        }
+        return false;
     }
 
     private static void NotifyTimelineChanged()
@@ -562,5 +939,13 @@ internal class D3D11RendererSettings : SettingsBase<D3D11RendererSettings>
         catch { }
     }
 
-    public override void Initialize() { }
+    public override void Initialize()
+    {
+        if (shadowDefaultsMigrationVersion < 1)
+        {
+            enableShadow = true;
+            enableSoftShadow = true;
+            shadowDefaultsMigrationVersion = 1;
+        }
+    }
 }

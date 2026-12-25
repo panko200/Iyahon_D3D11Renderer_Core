@@ -43,7 +43,11 @@ internal sealed class D3DLightShapeSource : IShapeSource
         if (dir.LengthSquared() < 1e-6f)
             dir = new Vector3(0, -1, 0);
         else
+        {
+            if (BlenderAxisContext.IsBlenderAxisActive)
+                dir = BlenderAxisMath.BlenderToWorld(dir);
             dir = Vector3.Normalize(dir);
+        }
 
         var lightData = new LightData
         {
@@ -59,6 +63,8 @@ internal sealed class D3DLightShapeSource : IShapeSource
             SpotOuterAngle = (float)_parameter.SpotOuterAngle.GetValue(frame, length, fps),
             AreaWidth = (float)_parameter.AreaWidth.GetValue(frame, length, fps),
             AreaHeight = (float)_parameter.AreaHeight.GetValue(frame, length, fps),
+            AreaInnerAngle = (float)_parameter.AreaInnerAngle.GetValue(frame, length, fps),
+            AreaOuterAngle = (float)_parameter.AreaOuterAngle.GetValue(frame, length, fps),
             CastShadow = _parameter.CastShadow,
             ShadowIntensity = (float)_parameter.ShadowIntensity.GetValue(frame, length, fps),
             ShadowBias = (float)_parameter.ShadowBias.GetValue(frame, length, fps),

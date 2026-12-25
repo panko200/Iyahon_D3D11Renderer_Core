@@ -60,10 +60,15 @@ public class D3DRenderContext
     public bool IsOitPass { get; set; } = false;
     public bool IsSemiTransPass { get; set; } = false;
     public bool IsDepthOnlyPass { get; set; } = false;
+    public bool DisableLighting { get; set; } = false;
+    public SceneWindField SceneWind { get; set; }
 
     public MaterialOverrideParameters Material { get; set; }
     public ID3D11ShaderResourceView? NormalMapSrv { get; set; }
     public ID3D11ShaderResourceView? RoughnessMapSrv { get; set; }
+    public Vector2 BoundsCenter { get; set; }
+    public Effects.CenterPoint3DParameters CenterPoint3D { get; set; }
+    public long FrameSequenceId { get; set; }
 }
 
 /// <summary>
@@ -114,4 +119,35 @@ public interface ID3DEffect : IDisposable
 /// </summary>
 public interface IOitCapableD3DEffect : ID3DEffect
 {
+}
+
+/// <summary>
+/// 外部の「D3Dメッシュ変形」(3Dラティス) を受け取ってジオメトリを変形できるD3Dエフェクト用インターフェース。
+/// </summary>
+public interface ILatticeDeformableD3DEffect : ID3DEffect
+{
+    MeshDeform.Lattice3DData? Lattice { get; set; }
+}
+
+/// <summary>
+/// 外部の「D3Dモディファイア」スタックを受け取ってジオメトリを変形できるD3Dエフェクト用インターフェース。
+/// </summary>
+public interface IModifierDeformableD3DEffect : ID3DEffect
+{
+    string? ModifierStackJson { get; set; }
+}
+
+/// <summary>
+/// メイン描画の半透明・OIT解決後に、深度テスト有効・深度書き込み無効で
+/// 追加描画（加算発光パーティクルやStandardモードの多層ソフトパーティクル等）を行うD3Dエフェクト用インターフェース。
+/// </summary>
+public interface IPostPassD3DEffect : ID3DEffect
+{
+    bool UsesPostTransparentPass { get; }
+    bool IsPostPassAdditive { get; }
+    void RenderPostPass(
+        ID3D11DeviceContext ctx,
+        ID3D11Device device,
+        ID3D11ShaderResourceView inputSrv,
+        D3DRenderContext renderContext);
 }

@@ -57,6 +57,16 @@ internal sealed class EditableEdge
 }
 
 /// <summary>
+/// 編集可能メッシュのサブパーツ情報 (アウトライナー階層用)。
+/// </summary>
+internal sealed class EditablePart
+{
+    public string Name = "Part";
+
+    public EditablePart Clone() => new() { Name = Name };
+}
+
+/// <summary>
 /// 編集可能メッシュの面 (三角形・四角形・N角形対応)。
 /// </summary>
 internal sealed class EditableFace
@@ -65,6 +75,7 @@ internal sealed class EditableFace
     public List<Vector2> FaceUVs = new();
     public List<Vector3>? FaceCornerNormals;
     public int MaterialIndex;
+    public int PartIndex;
     public bool Smooth;
     public Vector3 FaceNormal = Vector3.UnitY;
 
@@ -74,6 +85,7 @@ internal sealed class EditableFace
         FaceUVs = new List<Vector2>(FaceUVs),
         FaceCornerNormals = FaceCornerNormals != null ? new List<Vector3>(FaceCornerNormals) : null,
         MaterialIndex = MaterialIndex,
+        PartIndex = PartIndex,
         Smooth = Smooth,
         FaceNormal = FaceNormal
     };
@@ -96,6 +108,8 @@ internal sealed class EditableMaterial
     public bool CastShadow = true;
     /// <summary>元ファイルモデルのパートインデックス（テクスチャ借用用、新規追加スロットは -1）。</summary>
     public int SourcePartIndex = -1;
+    /// <summary>複数モデル統合時にテクスチャ借用元ファイルパスを保持する。</summary>
+    public string? SourceFilePath;
     /// <summary>このマテリアルに設定されたシェーダーノードグラフ (未設定時は null)。</summary>
     public Shading.MaterialNodeGraph? NodeGraph;
 
@@ -112,6 +126,7 @@ internal sealed class EditableMaterial
         CullBackface = CullBackface,
         CastShadow = CastShadow,
         SourcePartIndex = SourcePartIndex,
+        SourceFilePath = SourceFilePath,
         NodeGraph = NodeGraph?.Clone()
     };
 }
@@ -127,6 +142,7 @@ internal sealed class EditableMesh
     public List<EditableEdge> Edges { get; } = new();
     public List<EditableFace> Faces { get; } = new();
     public List<EditableMaterial> Materials { get; } = new();
+    public List<EditablePart> Parts { get; } = new();
 
     /// <summary>
     /// 編集中もモデルの正規化位置・スケールが飛ばないよう固定する基準バウンズ。
@@ -157,6 +173,8 @@ internal sealed class EditableMesh
         foreach (var f in Faces) copy.Faces.Add(f.Clone());
         copy.Materials.Capacity = Materials.Count;
         foreach (var m in Materials) copy.Materials.Add(m.Clone());
+        copy.Parts.Capacity = Parts.Count;
+        foreach (var p in Parts) copy.Parts.Add(p.Clone());
         return copy;
     }
 
@@ -201,14 +219,16 @@ internal sealed class EditableMesh
     /// </summary>
     public void RebuildEdges(bool preserveLooseEdges = true)
     {
-        var seen = new HashSet<ulong>();
-        var result = new List<EditableEdge>(Faces.Count * 2 + Edges.Count);
+        static (int, int) PackEdge(int a, int b) => a < b ? (a, b) : (b, a);
 
-        static ulong PackEdge(int a, int b)
+        int estEdges = Math.Max(16, Faces.Count * 3 / 2);
+        var seen = new HashSet<(int, int)>(estEdges);
+        var result = preserveLooseEdges ? new List<EditableEdge>(estEdges + Edges.Count) : Edges;
+        if (!preserveLooseEdges)
         {
-            uint lo = (uint)Math.Min(a, b);
-            uint hi = (uint)Math.Max(a, b);
-            return ((ulong)lo << 32) | hi;
+            Edges.Clear();
+            if (Edges.Capacity < estEdges)
+                Edges.Capacity = estEdges;
         }
 
         for (int fi = 0; fi < Faces.Count; fi++)
@@ -221,7 +241,7 @@ internal sealed class EditableMesh
                 int a = verts[k];
                 int b = verts[(k + 1) % n];
                 if (a == b || a < 0 || b < 0 || a >= Vertices.Count || b >= Vertices.Count) continue;
-                ulong key = PackEdge(a, b);
+                var key = PackEdge(a, b);
                 if (seen.Add(key))
                 {
                     result.Add(new EditableEdge(a, b));
@@ -238,16 +258,16 @@ internal sealed class EditableMesh
                 {
                     continue;
                 }
-                ulong key = PackEdge(e.V0, e.V1);
+                var key = PackEdge(e.V0, e.V1);
                 if (seen.Add(key))
                 {
                     result.Add(new EditableEdge(e.V0, e.V1));
                 }
             }
-        }
 
-        Edges.Clear();
-        Edges.AddRange(result);
+            Edges.Clear();
+            Edges.AddRange(result);
+        }
     }
 
     public int FindEdgeIndex(int a, int b)
@@ -444,6 +464,9 @@ internal sealed class EditableMesh
     /// インポート済みの ParsedModel から編集用メッシュを生成する。
     /// </summary>
     public static EditableMesh FromParsedModel(ParsedModel parsed)
+        => FromParsedModel(parsed, out _);
+
+    public static EditableMesh FromParsedModel(ParsedModel parsed, out int[] parsedToEditable)
     {
         var mesh = new EditableMesh
         {
@@ -454,11 +477,23 @@ internal sealed class EditableMesh
             RefScale = parsed.ModelScale > 1e-6f ? parsed.ModelScale : 1f
         };
 
+        int[]? partIdxMap = null;
         if (parsed.Parts.Count > 0)
         {
+            var partKeyToIdx = new Dictionary<string, int>(StringComparer.Ordinal);
+            partIdxMap = new int[parsed.Parts.Count];
             for (int partIdx = 0; partIdx < parsed.Parts.Count; partIdx++)
             {
                 var part = parsed.Parts[partIdx];
+                string partKey = ModelPartVisibilityStore.ResolvePartKey(part.GroupName, part.Name, partIdx);
+                if (!partKeyToIdx.TryGetValue(partKey, out int epIdx))
+                {
+                    epIdx = mesh.Parts.Count;
+                    partKeyToIdx[partKey] = epIdx;
+                    mesh.Parts.Add(new EditablePart { Name = partKey });
+                }
+                partIdxMap[partIdx] = epIdx;
+
                 mesh.Materials.Add(new EditableMaterial
                 {
                     Name = string.IsNullOrWhiteSpace(part.Name) ? $"Material.{partIdx:D3}" : part.Name,
@@ -471,17 +506,21 @@ internal sealed class EditableMesh
                     ForceOpaque = part.ForceOpaque,
                     CullBackface = part.CullBackface,
                     CastShadow = part.CastShadow,
-                    SourcePartIndex = partIdx
+                    SourcePartIndex = partIdx,
+                    SourceFilePath = part.SourceTextureFilePath
                 });
             }
         }
         else
         {
             mesh.Materials.Add(new EditableMaterial());
+            mesh.Parts.Add(new EditablePart { Name = "Part_0" });
         }
 
         // 重複頂点 (UV シーム / ハードエッジ分割頂点) を位置ベースで結合しつつ FaceUVs を保持
         var posMap = new Dictionary<(long, long, long), int>(parsed.Vertices.Length);
+        if (mesh.Vertices.Capacity < parsed.Vertices.Length)
+            mesh.Vertices.Capacity = parsed.Vertices.Length;
         var remap = new int[parsed.Vertices.Length];
         for (int i = 0; i < parsed.Vertices.Length; i++)
         {
@@ -501,25 +540,33 @@ internal sealed class EditableMesh
             }
             remap[i] = newIdx;
         }
+        parsedToEditable = remap;
 
         // パートごとに三角形を面として追加
-        if (parsed.Parts.Count > 0)
+        int estFaces = parsed.Indices.Length / 3;
+        bool skipCornerNormals = estFaces > 200_000;
+        if (mesh.Faces.Capacity < estFaces)
+            mesh.Faces.Capacity = estFaces;
+        if (parsed.Parts.Count > 0 && partIdxMap != null)
         {
             for (int partIdx = 0; partIdx < parsed.Parts.Count; partIdx++)
             {
                 var part = parsed.Parts[partIdx];
                 int end = Math.Min(parsed.Indices.Length, part.IndexOffset + part.IndexCount);
-                AddTrianglesRange(mesh, parsed, remap, part.IndexOffset, end, partIdx);
+                AddTrianglesRange(mesh, parsed, remap, part.IndexOffset, end, partIdx, partIdxMap[partIdx], skipCornerNormals);
             }
         }
         else
         {
-            AddTrianglesRange(mesh, parsed, remap, 0, parsed.Indices.Length, 0);
+            AddTrianglesRange(mesh, parsed, remap, 0, parsed.Indices.Length, 0, 0, skipCornerNormals);
         }
 
-        TryMergeCoplanarQuads(mesh);
+        // 大規模メッシュ (Bistro 等) ではクワッド統合・重複法線再計算をスキップして高速化
+        if (mesh.Faces.Count <= 50_000)
+            TryMergeCoplanarQuads(mesh);
         mesh.RebuildEdges(preserveLooseEdges: false);
-        mesh.RecalculateNormals();
+        if (mesh.Faces.Count <= 100_000)
+            mesh.RecalculateNormals();
         return mesh;
     }
 
@@ -533,7 +580,7 @@ internal sealed class EditableMesh
     }
 
     private static void AddTrianglesRange(
-        EditableMesh mesh, ParsedModel parsed, int[] remap, int start, int end, int matIndex)
+        EditableMesh mesh, ParsedModel parsed, int[] remap, int start, int end, int matIndex, int editablePartIndex, bool skipCornerNormals = false)
     {
         for (int idx = start; idx + 2 < end; idx += 3)
         {
@@ -574,15 +621,16 @@ internal sealed class EditableMesh
 
             mesh.Faces.Add(new EditableFace
             {
-                VertexIndices = new List<int> { v0, v1, v2 },
-                FaceUVs = new List<Vector2>
+                VertexIndices = new List<int>(3) { v0, v1, v2 },
+                FaceUVs = new List<Vector2>(3)
                 {
                     parsed.Vertices[r0].TexCoord,
                     parsed.Vertices[r1].TexCoord,
                     parsed.Vertices[r2].TexCoord
                 },
-                FaceCornerNormals = hasCornerNorms ? new List<Vector3> { n0, n1, n2 } : null,
+                FaceCornerNormals = (!skipCornerNormals && hasCornerNorms) ? new List<Vector3>(3) { n0, n1, n2 } : null,
                 MaterialIndex = matIndex,
+                PartIndex = editablePartIndex,
                 Smooth = isSmooth,
                 FaceNormal = fNorm
             });
@@ -636,7 +684,7 @@ internal sealed class EditableMesh
 
             var faceA = mesh.Faces[fA];
             var faceB = mesh.Faces[fB];
-            if (faceA.MaterialIndex != faceB.MaterialIndex || faceA.Smooth != faceB.Smooth)
+            if (faceA.MaterialIndex != faceB.MaterialIndex || faceA.PartIndex != faceB.PartIndex || faceA.Smooth != faceB.Smooth)
                 continue;
             if (Vector3.Dot(faceA.FaceNormal, faceB.FaceNormal) < 0.9999f)
                 continue;
@@ -707,6 +755,7 @@ internal sealed class EditableMesh
                 },
                 FaceCornerNormals = mergedFn,
                 MaterialIndex = faceA.MaterialIndex,
+                PartIndex = faceA.PartIndex,
                 Smooth = faceA.Smooth,
                 FaceNormal = faceA.FaceNormal
             });
@@ -746,26 +795,46 @@ internal sealed class EditableMesh
         RecalculateNormals();
 
         int matCount = Math.Max(1, Materials.Count);
-        var groupedFaces = new List<EditableFace>[matCount];
-        for (int i = 0; i < matCount; i++)
-            groupedFaces[i] = new List<EditableFace>();
+        int partCount = Math.Max(1, Parts.Count);
+        var groupDict = new Dictionary<(int PartIdx, int MatIdx), List<EditableFace>>();
+        var groupOrder = new List<(int PartIdx, int MatIdx)>();
 
         for (int fi = 0; fi < Faces.Count; fi++)
         {
             var face = Faces[fi];
             if (face.VertexIndices.Count < 3) continue;
+            int pi = Math.Clamp(face.PartIndex, 0, partCount - 1);
             int mi = Math.Clamp(face.MaterialIndex, 0, matCount - 1);
-            groupedFaces[mi].Add(face);
+            var key = (pi, mi);
+            if (!groupDict.TryGetValue(key, out var list))
+            {
+                list = new List<EditableFace>();
+                groupDict[key] = list;
+                groupOrder.Add(key);
+            }
+            list.Add(face);
         }
+
+        groupOrder.Sort((a, b) =>
+        {
+            int c = a.PartIdx.CompareTo(b.PartIdx);
+            return c != 0 ? c : a.MatIdx.CompareTo(b.MatIdx);
+        });
 
         var outVerts = new List<ModelVertex>(Faces.Count * 4);
         var outIndices = new List<uint>(Faces.Count * 6);
-        var outParts = new List<ParsedModelPart>(matCount);
+        var outParts = new List<ParsedModelPart>(Math.Max(1, groupOrder.Count));
 
-        for (int mi = 0; mi < matCount; mi++)
+        for (int gi = 0; gi < groupOrder.Count; gi++)
         {
-            var list = groupedFaces[mi];
+            var key = groupOrder[gi];
+            int pi = key.PartIdx;
+            int mi = key.MatIdx;
+            var list = groupDict[key];
             var mat = mi < Materials.Count ? Materials[mi] : new EditableMaterial();
+            string grpName = (Parts.Count > 0 && pi < Parts.Count && !string.IsNullOrWhiteSpace(Parts[pi].Name))
+                ? Parts[pi].Name
+                : mat.Name;
             int indexOffset = outIndices.Count;
 
             for (int fi = 0; fi < list.Count; fi++)
@@ -793,7 +862,84 @@ internal sealed class EditableMesh
                     });
                 }
 
+                int triIndexStart = outIndices.Count;
                 TriangulatePolygonInto(face, outVerts, baseVertex, outIndices);
+
+                if (!face.Smooth && face.FaceCornerNormals == null && n >= 4 && outIndices.Count - triIndexStart >= 6)
+                {
+                    Vector3 faceNorm = face.FaceNormal.LengthSquared() > 1e-10f
+                        ? Vector3.Normalize(face.FaceNormal)
+                        : Vector3.UnitY;
+                    bool nonPlanar = false;
+                    for (int ii = triIndexStart; ii + 2 < outIndices.Count; ii += 3)
+                    {
+                        var p0 = outVerts[(int)outIndices[ii]].Position;
+                        var p1 = outVerts[(int)outIndices[ii + 1]].Position;
+                        var p2 = outVerts[(int)outIndices[ii + 2]].Position;
+                        var triCross = Vector3.Cross(p1 - p0, p2 - p0);
+                        float lenSq = triCross.LengthSquared();
+                        if (lenSq > 1e-12f && Vector3.Dot(triCross / MathF.Sqrt(lenSq), faceNorm) < 0.9995f)
+                        {
+                            nonPlanar = true;
+                            break;
+                        }
+                    }
+
+                    if (nonPlanar)
+                    {
+                        int triCount = (outIndices.Count - triIndexStart) / 3;
+                        var triIndicesCopy = new uint[triCount * 3];
+                        for (int k = 0; k < triIndicesCopy.Length; k++)
+                            triIndicesCopy[k] = outIndices[triIndexStart + k];
+
+                        outIndices.RemoveRange(triIndexStart, triIndicesCopy.Length);
+                        outVerts.RemoveRange(baseVertex, outVerts.Count - baseVertex);
+
+                        for (int t = 0; t < triCount; t++)
+                        {
+                            uint i0 = triIndicesCopy[t * 3];
+                            uint i1 = triIndicesCopy[t * 3 + 1];
+                            uint i2 = triIndicesCopy[t * 3 + 2];
+
+                            int k0 = (int)i0 - baseVertex;
+                            int k1 = (int)i1 - baseVertex;
+                            int k2 = (int)i2 - baseVertex;
+                            var v0 = Vertices[face.VertexIndices[k0]];
+                            var v1 = Vertices[face.VertexIndices[k1]];
+                            var v2 = Vertices[face.VertexIndices[k2]];
+
+                            var triCross = Vector3.Cross(v1.Position - v0.Position, v2.Position - v0.Position);
+                            float lenSq = triCross.LengthSquared();
+                            Vector3 triNorm = lenSq > 1e-12f ? triCross / MathF.Sqrt(lenSq) : faceNorm;
+
+                            int newBase = outVerts.Count;
+                            outVerts.Add(new ModelVertex
+                            {
+                                Position = v0.Position,
+                                Normal = triNorm,
+                                TexCoord = k0 < face.FaceUVs.Count ? face.FaceUVs[k0] : v0.UV,
+                                Color = v0.Color,
+                            });
+                            outVerts.Add(new ModelVertex
+                            {
+                                Position = v1.Position,
+                                Normal = triNorm,
+                                TexCoord = k1 < face.FaceUVs.Count ? face.FaceUVs[k1] : v1.UV,
+                                Color = v1.Color,
+                            });
+                            outVerts.Add(new ModelVertex
+                            {
+                                Position = v2.Position,
+                                Normal = triNorm,
+                                TexCoord = k2 < face.FaceUVs.Count ? face.FaceUVs[k2] : v2.UV,
+                                Color = v2.Color,
+                            });
+                            outIndices.Add((uint)newBase);
+                            outIndices.Add((uint)(newBase + 1));
+                            outIndices.Add((uint)(newBase + 2));
+                        }
+                    }
+                }
             }
 
             int indexCount = outIndices.Count - indexOffset;
@@ -802,6 +948,8 @@ internal sealed class EditableMesh
                 outParts.Add(new ParsedModelPart
                 {
                     Name = mat.Name,
+                    GroupName = grpName,
+                    SourceTextureFilePath = mat.SourceFilePath,
                     IndexOffset = indexOffset,
                     IndexCount = indexCount,
                     BaseColor = mat.BaseColor,
@@ -830,7 +978,10 @@ internal sealed class EditableMesh
             BoundsMin = geomMin,
             BoundsMax = geomMax,
             ModelCenter = HasRefBounds ? RefCenter : geomCenter,
-            ModelScale = HasRefBounds ? RefScale : geomScale
+            ModelScale = HasRefBounds ? RefScale : geomScale,
+            HasRefBounds = HasRefBounds,
+            RefBoundsMin = RefBoundsMin,
+            RefBoundsMax = RefBoundsMax,
         };
     }
 
@@ -1533,6 +1684,384 @@ internal sealed class EditableMesh
 
     #endregion
 
+    #region サブパーツ管理 & 複数メッシュ統合 (Join) / 分離 (Separate)
+
+    public int EnsurePart(string name)
+    {
+        string clean = string.IsNullOrWhiteSpace(name) ? "Part" : name.Trim();
+        for (int i = 0; i < Parts.Count; i++)
+        {
+            if (string.Equals(Parts[i].Name, clean, StringComparison.Ordinal))
+                return i;
+        }
+        Parts.Add(new EditablePart { Name = clean });
+        return Parts.Count - 1;
+    }
+
+    public int AddUniquePart(string baseName)
+    {
+        string clean = string.IsNullOrWhiteSpace(baseName) ? "Part" : baseName.Trim();
+        bool exists = false;
+        for (int i = 0; i < Parts.Count; i++)
+        {
+            if (string.Equals(Parts[i].Name, clean, StringComparison.Ordinal))
+            {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists)
+        {
+            Parts.Add(new EditablePart { Name = clean });
+            return Parts.Count - 1;
+        }
+        for (int n = 2; n < 10000; n++)
+        {
+            string candidate = $"{clean}_{n}";
+            bool dup = false;
+            for (int i = 0; i < Parts.Count; i++)
+            {
+                if (string.Equals(Parts[i].Name, candidate, StringComparison.Ordinal))
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup)
+            {
+                Parts.Add(new EditablePart { Name = candidate });
+                return Parts.Count - 1;
+            }
+        }
+        Parts.Add(new EditablePart { Name = $"{clean}_{Parts.Count}" });
+        return Parts.Count - 1;
+    }
+
+    public int FindPartIndex(string partKey)
+    {
+        if (string.IsNullOrWhiteSpace(partKey)) return -1;
+        for (int i = 0; i < Parts.Count; i++)
+        {
+            if (string.Equals(Parts[i].Name, partKey, StringComparison.Ordinal))
+                return i;
+        }
+        return -1;
+    }
+
+    public List<int> AddPrimitiveAsPart(
+        EditablePrimitiveType type,
+        string partName,
+        float size,
+        Vector3 center,
+        int matIndex = 0)
+    {
+        if (Parts.Count == 0)
+            Parts.Add(new EditablePart { Name = "Base" });
+        int newPartIdx = AddUniquePart(partName);
+        int prevFaceCount = Faces.Count;
+        var addedVerts = AppendPrimitiveDetailed(this, type, center, size, matIndex);
+        for (int fi = prevFaceCount; fi < Faces.Count; fi++)
+            Faces[fi].PartIndex = newPartIdx;
+        return addedVerts;
+    }
+
+    public int AssignFacesToNewPart(IEnumerable<int> faceIndices, string baseName)
+    {
+        if (Parts.Count == 0)
+            Parts.Add(new EditablePart { Name = "Base" });
+        int newPartIdx = AddUniquePart(baseName);
+        foreach (int fi in faceIndices)
+        {
+            if ((uint)fi < (uint)Faces.Count)
+                Faces[fi].PartIndex = newPartIdx;
+        }
+        return newPartIdx;
+    }
+
+    public bool RenamePart(int partIndex, string newName)
+    {
+        if ((uint)partIndex >= (uint)Parts.Count) return false;
+        string clean = (newName ?? string.Empty).Trim();
+        if (clean.Length == 0) return false;
+        if (string.Equals(Parts[partIndex].Name, clean, StringComparison.Ordinal))
+            return true;
+
+        string candidate = clean;
+        for (int n = 2; n < 10000; n++)
+        {
+            bool conflict = false;
+            for (int i = 0; i < Parts.Count; i++)
+            {
+                if (i != partIndex && string.Equals(Parts[i].Name, candidate, StringComparison.Ordinal))
+                {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict) break;
+            candidate = $"{clean}_{n}";
+        }
+        Parts[partIndex].Name = candidate;
+        return true;
+    }
+
+    public bool RemovePart(int partIndex)
+    {
+        if (Parts.Count <= 1 || (uint)partIndex >= (uint)Parts.Count)
+            return false;
+
+        int remaining = 0;
+        for (int fi = 0; fi < Faces.Count; fi++)
+        {
+            if (Faces[fi].PartIndex != partIndex)
+                remaining++;
+        }
+        if (remaining == 0)
+            return false;
+
+        Faces.RemoveAll(f => f.PartIndex == partIndex);
+        Parts.RemoveAt(partIndex);
+        for (int fi = 0; fi < Faces.Count; fi++)
+        {
+            if (Faces[fi].PartIndex > partIndex)
+                Faces[fi].PartIndex--;
+        }
+
+        CompactUnusedVertices();
+        RebuildEdges(preserveLooseEdges: false);
+        RecalculateNormals();
+        return true;
+    }
+
+    public EditableMesh? ExtractPartAsMesh(int partIndex)
+    {
+        if ((uint)partIndex >= (uint)Parts.Count)
+            return null;
+
+        var selectedFaces = new List<EditableFace>();
+        for (int fi = 0; fi < Faces.Count; fi++)
+        {
+            if (Faces[fi].PartIndex == partIndex)
+                selectedFaces.Add(Faces[fi]);
+        }
+        if (selectedFaces.Count == 0)
+            return null;
+
+        var extracted = new EditableMesh
+        {
+            SourceFilePath = SourceFilePath,
+            HasRefBounds = HasRefBounds,
+            RefBoundsMin = RefBoundsMin,
+            RefBoundsMax = RefBoundsMax,
+            RefCenter = RefCenter,
+            RefScale = RefScale,
+        };
+        extracted.Parts.Add(Parts[partIndex].Clone());
+
+        var vMap = new Dictionary<int, int>();
+        var mMap = new Dictionary<int, int>();
+
+        for (int i = 0; i < selectedFaces.Count; i++)
+        {
+            var srcF = selectedFaces[i];
+            int srcMi = Math.Clamp(srcF.MaterialIndex, 0, Math.Max(0, Materials.Count - 1));
+            if (!mMap.TryGetValue(srcMi, out int dstMi))
+            {
+                dstMi = extracted.Materials.Count;
+                mMap[srcMi] = dstMi;
+                extracted.Materials.Add(srcMi < Materials.Count ? Materials[srcMi].Clone() : new EditableMaterial());
+            }
+
+            var dstVerts = new List<int>(srcF.VertexIndices.Count);
+            for (int k = 0; k < srcF.VertexIndices.Count; k++)
+            {
+                int svi = srcF.VertexIndices[k];
+                if (!vMap.TryGetValue(svi, out int dvi))
+                {
+                    dvi = extracted.Vertices.Count;
+                    vMap[svi] = dvi;
+                    extracted.Vertices.Add(Vertices[svi].Clone());
+                }
+                dstVerts.Add(dvi);
+            }
+
+            extracted.Faces.Add(new EditableFace
+            {
+                VertexIndices = dstVerts,
+                FaceUVs = new List<Vector2>(srcF.FaceUVs),
+                FaceCornerNormals = srcF.FaceCornerNormals != null ? new List<Vector3>(srcF.FaceCornerNormals) : null,
+                MaterialIndex = dstMi,
+                PartIndex = 0,
+                Smooth = srcF.Smooth,
+                FaceNormal = srcF.FaceNormal,
+            });
+        }
+
+        extracted.RebuildEdges(preserveLooseEdges: false);
+        extracted.RecalculateNormals();
+        return extracted;
+    }
+
+    public void MergeFrom(
+        EditableMesh source,
+        Matrix4x4 relativeTransform,
+        string defaultSourcePartName,
+        string? sourceFilePath)
+    {
+        if (source.Faces.Count == 0 && source.Vertices.Count == 0)
+            return;
+
+        if (!HasRefBounds)
+            CaptureRefBoundsFromCurrentGeometry();
+
+        if (Parts.Count == 0)
+            Parts.Add(new EditablePart { Name = "Base" });
+
+        Matrix4x4 normalMat = Matrix4x4.Invert(relativeTransform, out var invRel)
+            ? Matrix4x4.Transpose(invRel)
+            : Matrix4x4.Identity;
+        bool negativeDet = relativeTransform.GetDeterminant() < 0f;
+
+        int vertBase = Vertices.Count;
+        Vertices.Capacity = vertBase + source.Vertices.Count;
+        for (int i = 0; i < source.Vertices.Count; i++)
+        {
+            var sv = source.Vertices[i];
+            Vector3 p = Vector3.Transform(sv.Position, relativeTransform);
+            Vector3 n = Vector3.TransformNormal(sv.Normal, normalMat);
+            float nSq = n.LengthSquared();
+            n = nSq > 1e-10f ? n / MathF.Sqrt(nSq) : Vector3.UnitY;
+            Vertices.Add(new EditableVertex
+            {
+                Position = p,
+                Normal = n,
+                UV = sv.UV,
+                Color = sv.Color,
+            });
+        }
+
+        int matBase = Materials.Count;
+        string? effSrcFile = !string.IsNullOrWhiteSpace(sourceFilePath) ? sourceFilePath : source.SourceFilePath;
+        if (source.Materials.Count > 0)
+        {
+            for (int i = 0; i < source.Materials.Count; i++)
+            {
+                var mc = source.Materials[i].Clone();
+                if (string.IsNullOrWhiteSpace(mc.SourceFilePath) && !string.IsNullOrWhiteSpace(effSrcFile))
+                    mc.SourceFilePath = effSrcFile;
+                Materials.Add(mc);
+            }
+        }
+        else
+        {
+            var fallback = new EditableMaterial { Name = defaultSourcePartName };
+            if (!string.IsNullOrWhiteSpace(effSrcFile))
+                fallback.SourceFilePath = effSrcFile;
+            Materials.Add(fallback);
+        }
+
+        int[] partRemap;
+        if (source.Parts.Count > 1)
+        {
+            partRemap = new int[source.Parts.Count];
+            for (int i = 0; i < source.Parts.Count; i++)
+            {
+                string pn = !string.IsNullOrWhiteSpace(source.Parts[i].Name)
+                    ? source.Parts[i].Name
+                    : $"{defaultSourcePartName}_{i}";
+                partRemap[i] = AddUniquePart(pn);
+            }
+        }
+        else
+        {
+            int singleIdx = AddUniquePart(defaultSourcePartName);
+            partRemap = new[] { singleIdx };
+        }
+
+        Faces.Capacity = Faces.Count + source.Faces.Count;
+        for (int fi = 0; fi < source.Faces.Count; fi++)
+        {
+            var sf = source.Faces[fi];
+            int cnt = sf.VertexIndices.Count;
+            if (cnt < 3) continue;
+
+            var dVerts = new List<int>(cnt);
+            var dUvs = new List<Vector2>(sf.FaceUVs.Count);
+            List<Vector3>? dNorms = sf.FaceCornerNormals != null ? new List<Vector3>(sf.FaceCornerNormals.Count) : null;
+
+            for (int k = 0; k < cnt; k++)
+            {
+                int srcK = negativeDet ? (cnt - 1 - k) : k;
+                dVerts.Add(vertBase + sf.VertexIndices[srcK]);
+                if (srcK < sf.FaceUVs.Count)
+                    dUvs.Add(sf.FaceUVs[srcK]);
+                if (dNorms != null && sf.FaceCornerNormals != null && srcK < sf.FaceCornerNormals.Count)
+                {
+                    Vector3 cn = Vector3.TransformNormal(sf.FaceCornerNormals[srcK], normalMat);
+                    float cSq = cn.LengthSquared();
+                    dNorms.Add(cSq > 1e-10f ? cn / MathF.Sqrt(cSq) : Vector3.UnitY);
+                }
+            }
+
+            int mappedPart = partRemap[Math.Clamp(sf.PartIndex, 0, partRemap.Length - 1)];
+            Faces.Add(new EditableFace
+            {
+                VertexIndices = dVerts,
+                FaceUVs = dUvs,
+                FaceCornerNormals = dNorms,
+                MaterialIndex = matBase + Math.Max(0, sf.MaterialIndex),
+                PartIndex = mappedPart,
+                Smooth = sf.Smooth,
+                FaceNormal = Vector3.UnitY,
+            });
+        }
+
+        RebuildEdges(preserveLooseEdges: true);
+        RecalculateNormals();
+    }
+
+    private void CompactUnusedVertices()
+    {
+        var used = new bool[Vertices.Count];
+        for (int fi = 0; fi < Faces.Count; fi++)
+        {
+            var vs = Faces[fi].VertexIndices;
+            for (int k = 0; k < vs.Count; k++)
+            {
+                int vi = vs[k];
+                if ((uint)vi < (uint)used.Length)
+                    used[vi] = true;
+            }
+        }
+
+        var remap = new int[Vertices.Count];
+        int write = 0;
+        for (int i = 0; i < Vertices.Count; i++)
+        {
+            if (used[i])
+            {
+                remap[i] = write;
+                if (write != i) Vertices[write] = Vertices[i];
+                write++;
+            }
+            else
+            {
+                remap[i] = -1;
+            }
+        }
+        if (write < Vertices.Count)
+            Vertices.RemoveRange(write, Vertices.Count - write);
+
+        for (int fi = 0; fi < Faces.Count; fi++)
+        {
+            var vs = Faces[fi].VertexIndices;
+            for (int k = 0; k < vs.Count; k++)
+                vs[k] = remap[vs[k]];
+        }
+    }
+
+    #endregion
+
     #region シリアライズ (EmbeddedMeshData)
 
     private sealed class MeshDto
@@ -1543,6 +2072,8 @@ internal sealed class EditableMesh
         public float[] u { get; set; } = Array.Empty<float>();
         public int[][] f { get; set; } = Array.Empty<int[]>();
         public int[] fm { get; set; } = Array.Empty<int>();
+        public int[]? fp { get; set; }
+        public string[]? pt { get; set; }
         public byte[] fs { get; set; } = Array.Empty<byte>();
         public float[][] fu { get; set; } = Array.Empty<float[]>();
         public float[][]? fn { get; set; }
@@ -1567,6 +2098,7 @@ internal sealed class EditableMesh
         public bool cb { get; set; }
         public bool cs { get; set; } = true;
         public int? sp { get; set; }
+        public string? sf { get; set; }
         public Shading.MaterialNodeGraph? ng { get; set; }
     }
 
@@ -1580,6 +2112,8 @@ internal sealed class EditableMesh
             u = new float[Vertices.Count * 2],
             f = new int[Faces.Count][],
             fm = new int[Faces.Count],
+            fp = Parts.Count > 0 ? new int[Faces.Count] : null,
+            pt = Parts.Count > 0 ? Parts.ConvertAll(pt => pt.Name).ToArray() : null,
             fs = new byte[Faces.Count],
             fu = new float[Faces.Count][],
             hr = HasRefBounds,
@@ -1624,6 +2158,7 @@ internal sealed class EditableMesh
             var face = Faces[fi];
             dto.f[fi] = face.VertexIndices.ToArray();
             dto.fm[fi] = face.MaterialIndex;
+            if (dto.fp != null) dto.fp[fi] = face.PartIndex;
             dto.fs[fi] = face.Smooth ? (byte)1 : (byte)0;
 
             int uvLen = face.FaceUVs.Count;
@@ -1699,6 +2234,7 @@ internal sealed class EditableMesh
                     cb = m.CullBackface,
                     cs = m.CastShadow,
                     sp = m.SourcePartIndex,
+                    sf = m.SourceFilePath,
                     ng = m.NodeGraph
                 };
             }
@@ -1788,6 +2324,7 @@ internal sealed class EditableMesh
                         CullBackface = md.cb,
                         CastShadow = md.cs,
                         SourcePartIndex = md.sp ?? i,
+                        SourceFilePath = md.sf,
                         NodeGraph = md.ng?.Clone()
                     });
                 }
@@ -1795,6 +2332,12 @@ internal sealed class EditableMesh
             else
             {
                 result.Materials.Add(new EditableMaterial());
+            }
+
+            if (dto.pt != null && dto.pt.Length > 0)
+            {
+                for (int i = 0; i < dto.pt.Length; i++)
+                    result.Parts.Add(new EditablePart { Name = string.IsNullOrWhiteSpace(dto.pt[i]) ? $"Part_{i}" : dto.pt[i] });
             }
 
             if (dto.f != null)
@@ -1835,6 +2378,9 @@ internal sealed class EditableMesh
                         FaceUVs = faceUvs,
                         FaceCornerNormals = cornerNormals,
                         MaterialIndex = (dto.fm != null && fi < dto.fm.Length) ? dto.fm[fi] : 0,
+                        PartIndex = (dto.fp != null && fi < dto.fp.Length && result.Parts.Count > 0)
+                            ? Math.Clamp(dto.fp[fi], 0, result.Parts.Count - 1)
+                            : 0,
                         Smooth = dto.fs != null && fi < dto.fs.Length && dto.fs[fi] != 0
                     });
                 }

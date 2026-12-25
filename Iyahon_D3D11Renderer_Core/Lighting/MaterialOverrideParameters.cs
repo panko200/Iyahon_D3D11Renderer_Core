@@ -20,4 +20,10 @@ public struct MaterialOverrideParameters
     public float UvScale;
     public float Transmission;
     public float Ior;
+    public float Subsurface;
+    public Vector3 SubsurfaceColor; // linear RGB
+    public float Sheen;
+    public bool ShadowCatcher;
+    public float Anisotropic;
+    public float AnisotropicRotationDeg;
 }

@@ -92,15 +92,24 @@ internal static class LightManager
         int screenHeight,
         in EnvironmentParameters environment,
         in Matrix4x4 fallbackCameraMatrix)
+        => BuildFramePlan(activeLights, preparedItems, screenWidth, screenHeight, in environment, in fallbackCameraMatrix, forceShadow: false);
+
+    public static LightingFramePlan BuildFramePlan(
+        IReadOnlyList<LightData> activeLights,
+        IReadOnlyList<PreparedRenderItem> preparedItems,
+        int screenWidth,
+        int screenHeight,
+        in EnvironmentParameters environment,
+        in Matrix4x4 fallbackCameraMatrix,
+        bool forceShadow,
+        float perspectiveDistance = 1000f)
     {
         var settings = D3D11RendererSettings.Default;
         int pageSize = (int)settings.ShadowResolution;
         long maxVramBytes = (long)settings.ShadowMemoryBudget * 1024L * 1024L;
 
         // 1. カメラ情報の正確な抽出 (YMM4 カメラ位置: ビュー空間 (0,0,+1000) が視点、+Z方向がカメラ手前)
-        Matrix4x4 cameraMatrix = preparedItems.Count > 0
-            ? preparedItems[0].Item.DrawDescription.Camera
-            : (fallbackCameraMatrix.M44 != 0f ? fallbackCameraMatrix : Matrix4x4.Identity);
+        Matrix4x4 cameraMatrix = ResolveCameraMatrix(preparedItems, in fallbackCameraMatrix);
         if (!Matrix4x4.Invert(cameraMatrix, out var invCam))
         {
             invCam = Matrix4x4.Identity;
@@ -126,7 +135,7 @@ internal static class LightManager
         var flatTiers = new List<int>();
         var flatPriorities = new List<int>();
 
-        bool shadowsEnabled = settings.EnableShadow && lightCount > 0 && preparedItems.Count > 0;
+        bool shadowsEnabled = (settings.EnableShadow || forceShadow) && lightCount > 0 && preparedItems.Count > 0;
         int requestedCascades = (int)settings.ShadowCascadeCount;
 
         for (int i = 0; i < lightCount; i++)
@@ -184,7 +193,7 @@ internal static class LightManager
 
                 int tier = dist <= 4000f ? 1 : (dist <= 8000f ? 2 : 3);
                 int prio = dist <= 4000f ? 50 : (dist <= 8000f ? 30 : 10);
-                float nearP = Math.Clamp(range * 0.005f, 10f, 50f);
+                float nearP = Math.Clamp(range * 0.001f, 2.0f, 15.0f);
 
                 requests.Add(new ShadowRequest
                 {
@@ -219,12 +228,14 @@ internal static class LightManager
                 int tier = dist <= 3500f ? 0 : (dist <= 7000f ? 1 : 2);
                 int prio = dist <= 3500f ? 60 : (dist <= 7000f ? 40 : 20);
 
-                float fovRad = 130f * MathF.PI / 180f;
-                float tanHalfFov = MathF.Tan(fovRad * 0.5f);
+                float outerDeg = Math.Clamp(light.AreaOuterAngle, 5f, 80f);
+                float frustumHalfDeg = Math.Clamp(outerDeg + 1.0f, 6f, 81f);
+                float fovRad = frustumHalfDeg * 2f * (MathF.PI / 180f);
+                float tanHalfFov = MathF.Tan(frustumHalfDeg * (MathF.PI / 180f));
                 float halfW = MathF.Max(1f, light.AreaWidth * 0.5f);
                 float halfH = MathF.Max(1f, light.AreaHeight * 0.5f);
-                float backOffset = MathF.Max(MathF.Max(halfW, halfH) / tanHalfFov, 15f);
-                float nearP = backOffset;
+                float backOffset = MathF.Max(MathF.Max(halfW, halfH) / tanHalfFov, 8f);
+                float nearP = MathF.Max(backOffset, 2f);
                 float farP = backOffset + range;
 
                 requests.Add(new ShadowRequest
@@ -260,7 +271,7 @@ internal static class LightManager
                 float outerDeg = Math.Clamp(light.SpotOuterAngle, 1f, 89f);
                 float fovRad = outerDeg * 2f * (MathF.PI / 180f);
                 float tanHalfFov = MathF.Tan(fovRad * 0.5f);
-                float nearP = Math.Clamp(range * 0.005f, 10f, 50f);
+                float nearP = Math.Clamp(range * 0.001f, 2.0f, 15.0f);
 
                 requests.Add(new ShadowRequest
                 {
@@ -349,7 +360,7 @@ internal static class LightManager
                         lightView, invCam, screenWidth, screenHeight,
                         dNear, dFar, zNear, zFar,
                         sceneCenter, sceneRadius,
-                        tile.TileRes, out float worldUnitsPerTexel);
+                        tile.TileRes, out float worldUnitsPerTexel, perspectiveDistance);
 
                     float blendWidth = (c < req.EntryCount - 1) ? (dFar - dNear) * 0.10f : 0f;
 
@@ -407,7 +418,9 @@ internal static class LightManager
             else if (req.ShadowMode == 2) // Area PCSS
             {
                 var tile = allocations[allocCursor++];
-                var lvp = BuildAreaViewProj(light, req.CameraPos, req.NearPlane, req.FarPlane, 130f * MathF.PI / 180f);
+                float outerDeg = Math.Clamp(light.AreaOuterAngle, 5f, 80f);
+                float frustumHalfDeg = Math.Clamp(outerDeg + 1.0f, 6f, 81f);
+                var lvp = BuildAreaViewProj(light, req.CameraPos, req.NearPlane, req.FarPlane, frustumHalfDeg * 2f * (MathF.PI / 180f));
 
                 var entry = new GpuShadowEntry
                 {
@@ -474,7 +487,7 @@ internal static class LightManager
             LightCount = lightCount,
             ShadowEntryCount = shadowEntries.Count,
             UseSimpleLight = lightCount > 0 ? 0f : 1f,
-            EnableShadow = (settings.EnableShadow && shadowEntries.Count > 0) ? 1f : 0f,
+            EnableShadow = ((settings.EnableShadow || forceShadow) && shadowEntries.Count > 0) ? 1f : 0f,
             AmbientIntensity = ambientInt,
             EnableSoftShadow = settings.EnableSoftShadow ? 1f : 0f,
             ShadowQuality = (int)settings.ShadowQuality,
@@ -502,6 +515,28 @@ internal static class LightManager
             RequiredPages = requiredPages,
             PageSize = pageSize,
         };
+    }
+
+    public static Matrix4x4 ResolveCameraMatrix(IReadOnlyList<PreparedRenderItem> items, in Matrix4x4 fallbackCameraMatrix)
+    {
+        Matrix4x4 resolved = Matrix4x4.Identity;
+        bool found = false;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var cam = items[i].Item.DrawDescription.Camera;
+            if (cam.M44 != 0f)
+            {
+                DepthSortRenderer.UnbakeCameraPerspective(in cam, null, out var clean, out _);
+                if (clean != Matrix4x4.Identity)
+                    return clean;
+                if (!found) { resolved = clean; found = true; }
+            }
+        }
+        if (!found && fallbackCameraMatrix.M44 != 0f)
+        {
+            DepthSortRenderer.UnbakeCameraPerspective(in fallbackCameraMatrix, null, out resolved, out _);
+        }
+        return resolved;
     }
 
     public static void ComputeSceneBounds(
@@ -581,10 +616,12 @@ internal static class LightManager
         Vector3 sceneCenter,
         float sceneRadius,
         int tileRes,
-        out float worldUnitsPerTexel)
+        out float worldUnitsPerTexel,
+        float perspectiveDistance = 1000f)
     {
-        float halfScreenW = screenWidth * 0.5f;
-        float halfScreenH = screenHeight * 0.5f;
+        float invFovScale = 1000f / DepthSortRenderer.ResolvePerspectiveDistance(perspectiveDistance);
+        float halfScreenW = screenWidth * 0.5f * invFovScale;
+        float halfScreenH = screenHeight * 0.5f * invFovScale;
 
         float zCamNear = 1000f - dNear;
         float zCamFar = 1000f - dFar;
@@ -697,7 +734,8 @@ internal static class LightManager
         out bool hasLight,
         out Vector2 lightScreenUv,
         out Vector3 lightColorLinear,
-        out float lightVisibility)
+        out float lightVisibility,
+        float perspectiveDistance = 1000f)
     {
         var camNormMat = MatrixTransformHelper.ComputeNormalMatrix(cameraMatrix);
         LightData? best = null;
@@ -750,7 +788,7 @@ internal static class LightManager
         dirCam = dirC.LengthSquared() > 1e-8f ? Vector3.Normalize(dirC) : new Vector3(0f, -0.5f, 0.866f);
 
         // Project lightOriginWorld to screen UV for crepuscular rays
-        var vp = DepthSortRenderer.BuildViewProjMatrix(cameraMatrix);
+        var vp = DepthSortRenderer.BuildViewProjMatrix(cameraMatrix, perspectiveDistance);
         var clip = Vector4.Transform(new Vector4(lightOriginWorld, 1f), vp);
         if (clip.W > 0.01f && screenWidth > 0 && screenHeight > 0)
         {

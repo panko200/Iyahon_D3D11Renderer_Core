@@ -69,8 +69,28 @@
       <HintPath>$(YMM4DirPath)Newtonsoft.Json.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="Microsoft.ML.OnnxRuntime">
+      <HintPath>$(YMM4DirPath)Microsoft.ML.OnnxRuntime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="OpenCvSharp">
+      <HintPath>$(YMM4DirPath)OpenCvSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
   </ItemGroup>
 
+
+  <ItemGroup>
+    <EmbeddedResource Include="Cycles\Dxr\CyclesDxrPathTrace.dxil" LogicalName="Iyahon_D3D11Renderer_Core.Cycles.Dxr.CyclesDxrPathTrace.dxil" />
+  </ItemGroup>
+
+  <Target Name="CompileCyclesDxrShader" BeforeTargets="BeforeBuild" Inputs="Cycles\Dxr\CyclesDxrPathTrace.hlsl" Outputs="Cycles\Dxr\CyclesDxrPathTrace.dxil">
+    <PropertyGroup>
+      <DxcExePath Condition="Exists('C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe')">C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe</DxcExePath>
+      <DxcExePath Condition="'$(DxcExePath)' == '' And Exists('C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\dxc.exe')">C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\dxc.exe</DxcExePath>
+    </PropertyGroup>
+    <Exec Condition="'$(DxcExePath)' != ''" Command="&quot;$(DxcExePath)&quot; -T cs_6_5 -E CS_CyclesPathTrace -O3 -Qstrip_debug -Fo &quot;$(MSBuildThisFileDirectory)Cycles\Dxr\CyclesDxrPathTrace.dxil&quot; &quot;$(MSBuildThisFileDirectory)Cycles\Dxr\CyclesDxrPathTrace.hlsl&quot;" />
+  </Target>
 
   <!-- ③ SkiaSharpのときと同じパターンで *.dll をまとめてコピー -->
   <Target Name="PostBuild" AfterTargets="PostBuildEvent">

@@ -98,9 +98,17 @@ internal class D3DLightShapeParameter : ShapeParameterBase
     [AnimationSlider("F0", "px", 0, 2000)]
     public Animation AreaHeight { get; } = new Animation(200, 0, 10000);
 
+    [Display(GroupName = "エリアライト設定", Name = "内側角度", Description = "エリア光の減衰が始まる半角（°）。外側角度より小さくすると端が柔らかく減衰します。")]
+    [AnimationSlider("F1", "°", 0, 80)]
+    public Animation AreaInnerAngle { get; } = new Animation(55, 0, 80);
+
+    [Display(GroupName = "エリアライト設定", Name = "外側角度", Description = "エリア光の照射範囲（半角°）。角度を狭めるとシャドウマップの解像度が集中して影が鮮明になります。")]
+    [AnimationSlider("F1", "°", 5, 80)]
+    public Animation AreaOuterAngle { get; } = new Animation(70, 5, 80);
+
     // ── 影設定 ──
 
-    [Display(GroupName = "影設定", Name = "影を落とす")]
+    [Display(GroupName = "影設定", Name = "影を落とす", Description = "ONにするとこの光源から影を落とします（D3D11描画設定の「影を有効にする」がOFFの場合は全体無効になります）。")]
     [ToggleSlider]
     public bool CastShadow
     {
@@ -109,10 +117,10 @@ internal class D3DLightShapeParameter : ShapeParameterBase
     }
     private bool castShadow = false;
 
-    [Display(GroupName = "影設定", Name = "影の濃さ")]
+    [Display(GroupName = "影設定", Name = "影の濃さ", Description = "影の暗さ（1.0で完全遮蔽・光貫通なし）。")]
     [AnimationSlider("F2", "", 0, 1)]
     [ShowPropertyEditorWhen(nameof(CastShadow), true)]
-    public Animation ShadowIntensity { get; } = new Animation(0.5, 0, 1);
+    public Animation ShadowIntensity { get; } = new Animation(1.0, 0, 1);
 
     [Display(GroupName = "影設定", Name = "シャドウバイアス")]
     [AnimationSlider("F5", "", 0.00001, 0.01)]
@@ -158,6 +166,8 @@ internal class D3DLightShapeParameter : ShapeParameterBase
         yield return SpotOuterAngle;
         yield return AreaWidth;
         yield return AreaHeight;
+        yield return AreaInnerAngle;
+        yield return AreaOuterAngle;
         yield return ShadowIntensity;
         yield return ShadowBias;
         yield return ShadowNormalBias;
@@ -190,8 +200,10 @@ internal class D3DLightShapeParameter : ShapeParameterBase
         public Animation SpotOuterAngle { get; } = new Animation(30, 0, 90);
         public Animation AreaWidth { get; } = new Animation(200, 0, 10000);
         public Animation AreaHeight { get; } = new Animation(200, 0, 10000);
+        public Animation AreaInnerAngle { get; } = new Animation(55, 0, 80);
+        public Animation AreaOuterAngle { get; } = new Animation(70, 5, 80);
         public bool CastShadow { get; set; }
-        public Animation ShadowIntensity { get; } = new Animation(0.5, 0, 1);
+        public Animation ShadowIntensity { get; } = new Animation(1.0, 0, 1);
         public Animation ShadowBias { get; } = new Animation(0.0005, 0.00001, 0.1);
         public Animation ShadowNormalBias { get; } = new Animation(1.5, 0, 10);
         public Animation ShadowSoftness { get; } = new Animation(1.0, 0, 5);
@@ -210,6 +222,8 @@ internal class D3DLightShapeParameter : ShapeParameterBase
             SpotOuterAngle.CopyFrom(p.SpotOuterAngle);
             AreaWidth.CopyFrom(p.AreaWidth);
             AreaHeight.CopyFrom(p.AreaHeight);
+            AreaInnerAngle.CopyFrom(p.AreaInnerAngle);
+            AreaOuterAngle.CopyFrom(p.AreaOuterAngle);
             CastShadow = p.CastShadow;
             ShadowIntensity.CopyFrom(p.ShadowIntensity);
             ShadowBias.CopyFrom(p.ShadowBias);
@@ -231,6 +245,8 @@ internal class D3DLightShapeParameter : ShapeParameterBase
             p.SpotOuterAngle.CopyFrom(SpotOuterAngle);
             p.AreaWidth.CopyFrom(AreaWidth);
             p.AreaHeight.CopyFrom(AreaHeight);
+            p.AreaInnerAngle.CopyFrom(AreaInnerAngle);
+            p.AreaOuterAngle.CopyFrom(AreaOuterAngle);
             p.CastShadow = CastShadow;
             p.ShadowIntensity.CopyFrom(ShadowIntensity);
             p.ShadowBias.CopyFrom(ShadowBias);

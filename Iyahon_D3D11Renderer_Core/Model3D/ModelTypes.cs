@@ -26,6 +26,8 @@ internal struct ModelVertex
 internal sealed class ParsedModelPart
 {
     public string Name = string.Empty;
+    public string GroupName = string.Empty;
+    public string? SourceTextureFilePath;
     public int IndexOffset;
     public int IndexCount;
     public Vector4 BaseColor = Vector4.One;
@@ -57,6 +59,7 @@ internal sealed class ParsedModelPart
     public string? EmbeddedTransmissionKey;
     public string? EmbeddedTransmissionExt;
     public bool ForceOpaque;
+    public float AlphaCutoff;
     public bool CullBackface;
     public bool CastShadow = true;
     public int SourcePartIndex = -1;
@@ -73,6 +76,11 @@ internal sealed class ParsedModel
     public Vector3 BoundsMax;
     public Vector3 ModelCenter;
     public float ModelScale = 1f;
+    public bool HasRefBounds;
+    public Vector3 RefBoundsMin;
+    public Vector3 RefBoundsMax;
+    public ShapeKeys.ShapeKeyData[]? ShapeKeys;
+    public Rigging.SkeletonData? Skeleton;
 }
 
 internal static class ModelLoadHelper

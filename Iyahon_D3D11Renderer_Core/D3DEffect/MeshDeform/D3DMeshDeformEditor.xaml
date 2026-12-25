@@ -1,0 +1,103 @@
+<UserControl x:Class="Iyahon_D3D11Renderer_Core.D3DEffect.MeshDeform.D3DMeshDeformEditor"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctrl="clr-namespace:YukkuriMovieMaker.Controls;assembly=YukkuriMovieMaker.Plugin"
+             Name="this">
+  <UserControl.Resources>
+    <Style x:Key="D3DLatticeResizeHandle" TargetType="{x:Type Thumb}">
+      <Setter Property="Height" Value="6"/>
+      <Setter Property="Cursor" Value="SizeNS"/>
+      <Setter Property="ToolTip" Value="ドラッグでXYグリッドの高さを調整できます"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="{x:Type Thumb}">
+            <Border x:Name="bar" Background="#333842"/>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bar" Property="Background" Value="#5A6474"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </UserControl.Resources>
+
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition x:Name="canvasRow" Height="176" MinHeight="110" MaxHeight="360"/>
+      <RowDefinition Height="6"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <!-- Zスライス選択 & クイックツールバー -->
+    <Grid Grid.Row="0" Margin="0,2,0,4">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+
+      <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+        <Button x:Name="prevSliceButton" Content="◀" Width="24" Height="22" Click="PrevSlice_Click"
+                ToolTip="ひとつ奥 (-Z) のスライスへ"/>
+        <TextBlock x:Name="sliceLabel" Text="Z 1 / 2 (奥)" Margin="6,0" VerticalAlignment="Center"
+                   FontSize="11" FontWeight="SemiBold"/>
+        <Button x:Name="nextSliceButton" Content="▶" Width="24" Height="22" Click="NextSlice_Click"
+                ToolTip="ひとつ手前 (+Z) のスライスへ"/>
+      </StackPanel>
+
+      <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+        <Button Content="2×2×1" Padding="5,2" Margin="2,0" FontSize="10" Click="Preset221_Click"
+                ToolTip="平面 2×2 格子に切替"/>
+        <Button Content="3×3×1" Padding="5,2" Margin="2,0" FontSize="10" Click="Preset331_Click"
+                ToolTip="平面 3×3 格子に切替"/>
+        <Button Content="2×2×2" Padding="5,2" Margin="2,0" FontSize="10" Click="Preset222_Click"
+                ToolTip="立体 2×2×2 格子に切替"/>
+        <Button Content="3×3×3" Padding="5,2" Margin="2,0" FontSize="10" Click="Preset333_Click"
+                ToolTip="立体 3×3×3 格子に切替"/>
+      </StackPanel>
+    </Grid>
+
+    <!-- 選択・リセット操作バー -->
+    <Grid Grid.Row="1" Margin="0,0,0,4">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <TextBlock x:Name="hintText" Grid.Column="0" FontSize="10" Opacity="0.72" VerticalAlignment="Center"
+                 Text="ドラッグ: X/Y移動 | Alt+縦ドラッグ: Z移動 | ダブルクリック: 0リセット"
+                 TextTrimming="CharacterEllipsis"/>
+      <StackPanel Grid.Column="1" Orientation="Horizontal">
+        <Button Content="スライス選択" Padding="6,2" Margin="2,0" FontSize="10" Click="SelectSliceAll_Click"
+                ToolTip="現在のZスライス上の全制御点を選択します"/>
+        <Button Content="選択リセット" Padding="6,2" Margin="2,0" FontSize="10" Click="ResetSelected_Click"
+                ToolTip="選択中の制御点オフセットを 0 に戻します"/>
+        <Button Content="全リセット" Padding="6,2" Margin="2,0,0,0" FontSize="10" Click="ResetAll_Click"
+                ToolTip="すべての制御点オフセットを 0 に戻します"/>
+      </StackPanel>
+    </Grid>
+
+    <!-- 2D XY 格子操作キャンバス (Z色分け・他スライス薄表示対応) -->
+    <Border Grid.Row="2" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="3"
+            Background="#161920" ClipToBounds="True">
+      <Canvas x:Name="latticeCanvas" Background="Transparent"
+              MouseLeftButtonDown="LatticeCanvas_MouseLeftButtonDown"
+              MouseMove="LatticeCanvas_MouseMove"
+              MouseLeftButtonUp="LatticeCanvas_MouseLeftButtonUp"
+              SizeChanged="LatticeCanvas_SizeChanged"/>
+    </Border>
+
+    <Thumb Grid.Row="3" x:Name="canvasResizeThumb" Style="{StaticResource D3DLatticeResizeHandle}"
+           DragDelta="CanvasResizeThumb_DragDelta"/>
+
+    <!-- 選択制御点のネイティブ YMM4 X/Y/Z アニメーションスライダ -->
+    <Grid Grid.Row="4" ClipToBounds="True" Margin="0,4,0,0">
+      <ctrl:PropertiesEditor x:Name="pointEditor" Margin="0,-22,0,0"
+                             BeginEdit="Editor_BeginEdit" EndEdit="Editor_EndEdit"
+                             Targets="{Binding ElementName=this, Path=TargetPoints}"/>
+    </Grid>
+  </Grid>
+</UserControl>

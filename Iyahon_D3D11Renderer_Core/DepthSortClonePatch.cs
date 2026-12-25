@@ -30,5 +30,8 @@ internal static class DepthSortClonePatch
         DepthSortRendererPatch.SetEnabledForItem(
             (IVideoItem)dst,
             DepthSortRendererPatch.IsEnabledForItem((IVideoItem)src));
+        DepthSortRendererPatch.SetLightingDisabledForItem(
+            (IVideoItem)dst,
+            DepthSortRendererPatch.IsLightingDisabledForItem((IVideoItem)src));
     }
 }

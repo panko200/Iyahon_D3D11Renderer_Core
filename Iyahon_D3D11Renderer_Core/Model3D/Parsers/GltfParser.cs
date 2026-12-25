@@ -46,12 +46,13 @@ internal static class GltfParser
         public readonly float Ior;
         public readonly int TransmissionImageIndex;
         public readonly bool ForceOpaque;
+        public readonly float AlphaCutoff;
 
         public GltfMaterialInfo(
             string name, Vector4 baseColor, Vector4 emissiveColor,
             float metallic, float roughness, int imageIndex,
             int normalImageIndex, float normalScale, int roughMetalImageIndex, int emissiveImageIndex,
-            float transmission, float ior, int transmissionImageIndex, bool forceOpaque)
+            float transmission, float ior, int transmissionImageIndex, bool forceOpaque, float alphaCutoff = 0f)
         {
             Name = name;
             BaseColor = baseColor;
@@ -67,6 +68,7 @@ internal static class GltfParser
             Ior = ior;
             TransmissionImageIndex = transmissionImageIndex;
             ForceOpaque = forceOpaque;
+            AlphaCutoff = alphaCutoff;
         }
     }
 
@@ -155,6 +157,10 @@ internal static class GltfParser
         if (!root.TryGetProperty("meshes", out var meshesEl) || meshesEl.ValueKind != JsonValueKind.Array)
             return null;
 
+        // Pre-parse skinning hierarchy (nodes + skins + optional VRM humanoid map)
+        var skinCtx = BuildGltfSkinContext(root, buffers, nodesEl);
+        List<Rigging.VertexSkinData>? skinWeights = skinCtx != null ? new List<Rigging.VertexSkinData>(4096) : null;
+
         var sceneNodes = new List<int>();
         if (root.TryGetProperty("scenes", out var scenesEl) && scenesEl.ValueKind == JsonValueKind.Array && scenesEl.GetArrayLength() > 0)
         {
@@ -170,11 +176,18 @@ internal static class GltfParser
             }
         }
 
+        bool hasVrmExpressions = root.TryGetProperty("extensions", out var rootExt) &&
+            (rootExt.TryGetProperty("VRM", out _) || rootExt.TryGetProperty("VRMC_vrm", out _));
+        var shapeAccs = new Dictionary<string, ShapeKeys.ShapeKeyAccumulator>(StringComparer.Ordinal);
+        var vrmMorphRefs = hasVrmExpressions
+            ? new Dictionary<(int MeshIdx, int TargetIdx), List<(int VertIdx, Vector3 DPos, Vector3 DNorm, bool HasNorm)>>()
+            : null;
+
         if (sceneNodes.Count > 0 && nodesEl.ValueKind == JsonValueKind.Array)
         {
             foreach (int nodeIdx in sceneNodes)
             {
-                TraverseNode(root, buffers, nodesEl, meshesEl, materials, images, nodeIdx, Matrix4x4.Identity, vertices, indices, parts);
+                TraverseNode(root, buffers, nodesEl, meshesEl, materials, images, nodeIdx, Matrix4x4.Identity, vertices, indices, parts, shapeAccs, vrmMorphRefs, skinCtx, skinWeights);
             }
         }
         else
@@ -182,8 +195,13 @@ internal static class GltfParser
             int mc = meshesEl.GetArrayLength();
             for (int m = 0; m < mc; m++)
             {
-                AppendMesh(root, buffers, meshesEl[m], materials, images, Matrix4x4.Identity, string.Empty, vertices, indices, parts);
+                AppendMesh(root, buffers, meshesEl[m], m, -1, materials, images, Matrix4x4.Identity, string.Empty, vertices, indices, parts, shapeAccs, vrmMorphRefs, skinCtx, skinWeights);
             }
+        }
+
+        if (hasVrmExpressions && vrmMorphRefs != null && vrmMorphRefs.Count > 0)
+        {
+            ApplyVrmExpressionMorphs(root, nodesEl, vrmMorphRefs, shapeAccs);
         }
 
         if (vertices.Count == 0 || indices.Count < 3) return null;
@@ -191,6 +209,27 @@ internal static class GltfParser
         var vertArr = vertices.ToArray();
         var idxArr = indices.ToArray();
         ModelLoadHelper.CalculateBounds(vertArr, out var bMin, out var bMax, out var center, out float scale);
+        var shapeKeys = ShapeKeys.ShapeKeyAccumulator.BuildAll(shapeAccs, vertArr.Length);
+
+        Rigging.SkeletonData? skeleton = null;
+        if (skinCtx != null && skinCtx.HasAnySkinnedVertex && skinWeights != null && skinWeights.Count == vertArr.Length)
+        {
+            skinCtx.Skeleton.VertexWeights = skinWeights.ToArray();
+            skinCtx.Skeleton.FinalizeSkeleton();
+            if (skinCtx.Skeleton.SpringChains.Length > 0 && skinCtx.Skeleton.SpringColliders.Length > 0)
+            {
+                for (int ci = 0; ci < skinCtx.Skeleton.SpringChains.Length; ci++)
+                {
+                    Rigging.SpringBone.SpringBoneBuilder.PrepareChainColliders(
+                        skinCtx.Skeleton, skinCtx.Skeleton.SpringChains[ci]);
+                }
+            }
+            else if (skinCtx.Skeleton.SpringChains.Length == 0)
+            {
+                skinCtx.Skeleton.EnsureAutoSpringBones(vertArr);
+            }
+            skeleton = skinCtx.Skeleton;
+        }
 
         return new ParsedModel
         {
@@ -201,6 +240,8 @@ internal static class GltfParser
             BoundsMax = bMax,
             ModelCenter = center,
             ModelScale = scale,
+            ShapeKeys = shapeKeys.Length > 0 ? shapeKeys : null,
+            Skeleton = skeleton,
         };
     }
 
@@ -460,13 +501,20 @@ internal static class GltfParser
             }
 
             bool forceOpaque = true;
+            float alphaCutoff = 0f;
             if (m.TryGetProperty("alphaMode", out var am))
             {
                 string? modeStr = am.GetString();
-                if (string.Equals(modeStr, "BLEND", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(modeStr, "MASK", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(modeStr, "BLEND", StringComparison.OrdinalIgnoreCase))
                 {
                     forceOpaque = false;
+                }
+                else if (string.Equals(modeStr, "MASK", StringComparison.OrdinalIgnoreCase))
+                {
+                    forceOpaque = false;
+                    alphaCutoff = m.TryGetProperty("alphaCutoff", out var ac) && ac.ValueKind == JsonValueKind.Number
+                        ? Math.Clamp(ac.GetSingle(), 0.01f, 0.99f)
+                        : 0.5f;
                 }
             }
             if (forceOpaque)
@@ -477,7 +525,7 @@ internal static class GltfParser
             list.Add(new GltfMaterialInfo(
                 name, baseColor, emissive, metallic, roughness,
                 imageIdx, normalImgIdx, normalScale, roughMetalImgIdx, emissiveImgIdx,
-                transmission, ior, transmissionImgIdx, forceOpaque));
+                transmission, ior, transmissionImgIdx, forceOpaque, alphaCutoff));
         }
         return list;
     }
@@ -493,44 +541,26 @@ internal static class GltfParser
         Matrix4x4 parentWorld,
         List<ModelVertex> vertices,
         List<uint> indices,
-        List<ParsedModelPart> parts)
+        List<ParsedModelPart> parts,
+        Dictionary<string, ShapeKeys.ShapeKeyAccumulator> shapeAccs,
+        Dictionary<(int MeshIdx, int TargetIdx), List<(int VertIdx, Vector3 DPos, Vector3 DNorm, bool HasNorm)>>? vrmMorphRefs,
+        GltfSkinContext? skinCtx,
+        List<Rigging.VertexSkinData>? skinWeights)
     {
         if ((uint)nodeIdx >= (uint)nodes.GetArrayLength()) return;
         var node = nodes[nodeIdx];
         string nodeName = node.TryGetProperty("name", out var nn) ? (nn.GetString() ?? string.Empty) : string.Empty;
 
-        Matrix4x4 local = Matrix4x4.Identity;
-        if (node.TryGetProperty("matrix", out var mProp) && mProp.GetArrayLength() == 16)
-        {
-            local = new Matrix4x4(
-                mProp[0].GetSingle(), mProp[1].GetSingle(), mProp[2].GetSingle(), mProp[3].GetSingle(),
-                mProp[4].GetSingle(), mProp[5].GetSingle(), mProp[6].GetSingle(), mProp[7].GetSingle(),
-                mProp[8].GetSingle(), mProp[9].GetSingle(), mProp[10].GetSingle(), mProp[11].GetSingle(),
-                mProp[12].GetSingle(), mProp[13].GetSingle(), mProp[14].GetSingle(), mProp[15].GetSingle());
-        }
-        else
-        {
-            Vector3 t = Vector3.Zero;
-            Quaternion r = Quaternion.Identity;
-            Vector3 s = Vector3.One;
-            if (node.TryGetProperty("translation", out var tp) && tp.GetArrayLength() == 3)
-                t = new Vector3(tp[0].GetSingle(), tp[1].GetSingle(), tp[2].GetSingle());
-            if (node.TryGetProperty("rotation", out var rp) && rp.GetArrayLength() == 4)
-                r = new Quaternion(rp[0].GetSingle(), rp[1].GetSingle(), rp[2].GetSingle(), rp[3].GetSingle());
-            if (node.TryGetProperty("scale", out var sp) && sp.GetArrayLength() == 3)
-                s = new Vector3(sp[0].GetSingle(), sp[1].GetSingle(), sp[2].GetSingle());
-
-            local = Matrix4x4.CreateScale(s) * Matrix4x4.CreateFromQuaternion(r) * Matrix4x4.CreateTranslation(t);
-        }
-
+        Matrix4x4 local = ReadNodeLocalMatrix(node);
         Matrix4x4 world = local * parentWorld;
 
         if (node.TryGetProperty("mesh", out var meshProp))
         {
             int meshIdx = meshProp.GetInt32();
+            int skinIdx = node.TryGetProperty("skin", out var skinProp) ? skinProp.GetInt32() : -1;
             if ((uint)meshIdx < (uint)meshes.GetArrayLength())
             {
-                AppendMesh(root, buffers, meshes[meshIdx], materials, images, world, nodeName, vertices, indices, parts);
+                AppendMesh(root, buffers, meshes[meshIdx], meshIdx, skinIdx, materials, images, world, nodeName, vertices, indices, parts, shapeAccs, vrmMorphRefs, skinCtx, skinWeights);
             }
         }
 
@@ -538,7 +568,7 @@ internal static class GltfParser
         {
             foreach (var c in ch.EnumerateArray())
             {
-                TraverseNode(root, buffers, nodes, meshes, materials, images, c.GetInt32(), world, vertices, indices, parts);
+                TraverseNode(root, buffers, nodes, meshes, materials, images, c.GetInt32(), world, vertices, indices, parts, shapeAccs, vrmMorphRefs, skinCtx, skinWeights);
             }
         }
     }
@@ -547,18 +577,25 @@ internal static class GltfParser
         JsonElement root,
         List<byte[]?> buffers,
         JsonElement mesh,
+        int meshIdx,
+        int skinIdx,
         List<GltfMaterialInfo> materials,
         List<GltfImageSource> images,
         in Matrix4x4 world,
         string fallbackName,
         List<ModelVertex> vertices,
         List<uint> indices,
-        List<ParsedModelPart> parts)
+        List<ParsedModelPart> parts,
+        Dictionary<string, ShapeKeys.ShapeKeyAccumulator> shapeAccs,
+        Dictionary<(int MeshIdx, int TargetIdx), List<(int VertIdx, Vector3 DPos, Vector3 DNorm, bool HasNorm)>>? vrmMorphRefs,
+        GltfSkinContext? skinCtx,
+        List<Rigging.VertexSkinData>? skinWeights)
     {
         if (!mesh.TryGetProperty("primitives", out var prims) || prims.ValueKind != JsonValueKind.Array)
             return;
 
         string meshName = mesh.TryGetProperty("name", out var mn) ? (mn.GetString() ?? fallbackName) : fallbackName;
+        List<string>? meshTargetNames = ReadTargetNames(mesh);
         Matrix4x4 normalMat = Matrix4x4.Invert(world, out var invWorld)
             ? Matrix4x4.Transpose(invWorld)
             : Matrix4x4.Identity;
@@ -585,6 +622,38 @@ internal static class GltfParser
             if (attrs.TryGetProperty("COLOR_0", out var colAccEl))
                 colors = ReadColorAccessor(root, buffers, colAccEl.GetInt32(), vCount);
 
+            int[]? skinJointMap = (skinCtx != null && skinIdx >= 0 && skinIdx < skinCtx.SkinJointToBone.Count)
+                ? skinCtx.SkinJointToBone[skinIdx]
+                : null;
+            bool hasSkinAttr = skinJointMap != null &&
+                attrs.TryGetProperty("JOINTS_0", out var jointsAccEl) &&
+                attrs.TryGetProperty("WEIGHTS_0", out var weightsAccEl);
+
+            // For non-identity mesh node transforms, ensure IBM cancels out the baked meshWorld transform
+            if (skinJointMap != null && skinCtx != null && Matrix4x4.Invert(world, out var invMeshWorld))
+            {
+                for (int j = 0; j < skinJointMap.Length; j++)
+                {
+                    int bIdx = skinJointMap[j];
+                    if ((uint)bIdx < (uint)skinCtx.Skeleton.Bones.Length && !skinCtx.AppliedMeshTransform[bIdx])
+                    {
+                        var b = skinCtx.Skeleton.Bones[bIdx];
+                        b.InverseBindMatrix = invMeshWorld * b.InverseBindMatrix;
+                        skinCtx.AppliedMeshTransform[bIdx] = true;
+                    }
+                }
+            }
+
+            (int B0, int B1, int B2, int B3)[]? joints = null;
+            Vector4[]? weights = null;
+            if (hasSkinAttr &&
+                attrs.TryGetProperty("JOINTS_0", out var jEl) &&
+                attrs.TryGetProperty("WEIGHTS_0", out var wEl))
+            {
+                joints = ReadJointsAccessor(root, buffers, jEl.GetInt32(), vCount);
+                weights = ReadWeightsAccessor(root, buffers, wEl.GetInt32(), vCount);
+            }
+
             int baseVertex = vertices.Count;
             for (int i = 0; i < vCount; i++)
             {
@@ -602,6 +671,24 @@ internal static class GltfParser
                     TexCoord = uvs != null && i < uvs.Length ? uvs[i] : Vector2.Zero,
                     Color = colors != null && i < colors.Length ? colors[i] : Vector4.One,
                 });
+
+                if (skinWeights != null)
+                {
+                    Rigging.VertexSkinData sw = default;
+                    if (skinJointMap != null && joints != null && weights != null && i < joints.Length && i < weights.Length)
+                    {
+                        var jt = joints[i];
+                        var wt = weights[i];
+                        if ((uint)jt.B0 < (uint)skinJointMap.Length && wt.X > 1e-6f) sw.AddWeight(skinJointMap[jt.B0], wt.X);
+                        if ((uint)jt.B1 < (uint)skinJointMap.Length && wt.Y > 1e-6f) sw.AddWeight(skinJointMap[jt.B1], wt.Y);
+                        if ((uint)jt.B2 < (uint)skinJointMap.Length && wt.Z > 1e-6f) sw.AddWeight(skinJointMap[jt.B2], wt.Z);
+                        if ((uint)jt.B3 < (uint)skinJointMap.Length && wt.W > 1e-6f) sw.AddWeight(skinJointMap[jt.B3], wt.W);
+                        sw.Normalize();
+                        if (sw.TotalWeight > 0f && skinCtx != null)
+                            skinCtx.HasAnySkinnedVertex = true;
+                    }
+                    skinWeights.Add(sw);
+                }
             }
 
             uint[] rawIndices = prim.TryGetProperty("indices", out var indAccEl)
@@ -616,6 +703,67 @@ internal static class GltfParser
             if (!hasNorm)
             {
                 ComputeFlatNormalsForRange(vertices, indices, startIndexOffset, addedIndices);
+            }
+
+            // Extract morph targets (shape keys) supporting dense & glTF 2.0 sparse accessors
+            if (prim.TryGetProperty("targets", out var targetsEl) && targetsEl.ValueKind == JsonValueKind.Array)
+            {
+                List<string>? primTargetNames = ReadTargetNames(prim) ?? meshTargetNames;
+                int tIdx = 0;
+                foreach (var targetEl in targetsEl.EnumerateArray())
+                {
+                    string tName = (primTargetNames != null && tIdx < primTargetNames.Count && !string.IsNullOrWhiteSpace(primTargetNames[tIdx]))
+                        ? primTargetNames[tIdx]
+                        : $"Target_{tIdx}";
+
+                    Dictionary<int, Vector3>? posDeltas = targetEl.TryGetProperty("POSITION", out var pAcc)
+                        ? ReadSparseVec3Deltas(root, buffers, pAcc.GetInt32(), vCount)
+                        : null;
+                    Dictionary<int, Vector3>? normDeltas = (hasNorm && targetEl.TryGetProperty("NORMAL", out var nAcc))
+                        ? ReadSparseVec3Deltas(root, buffers, nAcc.GetInt32(), vCount)
+                        : null;
+
+                    if (posDeltas != null && posDeltas.Count > 0)
+                    {
+                        if (!shapeAccs.TryGetValue(tName, out var acc))
+                        {
+                            acc = new ShapeKeys.ShapeKeyAccumulator(tName, ShapeKeys.ShapeKeyData.Classify(tName));
+                            shapeAccs[tName] = acc;
+                        }
+
+                        List<(int, Vector3, Vector3, bool)>? vrmSpan = null;
+                        if (vrmMorphRefs != null)
+                        {
+                            var spanKey = (meshIdx, tIdx);
+                            if (!vrmMorphRefs.TryGetValue(spanKey, out vrmSpan))
+                            {
+                                vrmSpan = new List<(int, Vector3, Vector3, bool)>(posDeltas.Count);
+                                vrmMorphRefs[spanKey] = vrmSpan;
+                            }
+                        }
+
+                        foreach (var kv in posDeltas)
+                        {
+                            int localVi = kv.Key;
+                            if ((uint)localVi >= (uint)vCount) continue;
+
+                            Vector3 dP = Vector3.TransformNormal(kv.Value, world);
+                            bool hasDn = false;
+                            Vector3 dN = Vector3.Zero;
+                            if (normDeltas != null && normDeltas.TryGetValue(localVi, out var rawDn))
+                            {
+                                dN = Vector3.TransformNormal(rawDn, normalMat);
+                                hasDn = true;
+                            }
+
+                            int globalVi = baseVertex + localVi;
+                            acc.AddDelta(globalVi, dP, dN, hasDn);
+                            vrmSpan?.Add((globalVi, dP, dN, hasDn));
+                        }
+                    }
+
+                    tIdx++;
+                }
             }
 
             GltfMaterialInfo mat = new(meshName, Vector4.One, Vector4.Zero, 0f, -1f, -1, -1, 1f, -1, -1, 0f, 1.5f, -1, true);
@@ -660,6 +808,7 @@ internal static class GltfParser
             parts.Add(new ParsedModelPart
             {
                 Name = string.IsNullOrEmpty(mat.Name) ? meshName : mat.Name,
+                GroupName = !string.IsNullOrWhiteSpace(fallbackName) ? fallbackName : meshName,
                 IndexOffset = startIndexOffset,
                 IndexCount = addedIndices,
                 BaseColor = mat.BaseColor,
@@ -690,7 +839,8 @@ internal static class GltfParser
                 EmbeddedTransmissionBytes = embTrBytes,
                 EmbeddedTransmissionKey = embTrKey,
                 EmbeddedTransmissionExt = embTrExt,
-                ForceOpaque = mat.ForceOpaque && texPath == null && embBytes == null,
+                ForceOpaque = mat.ForceOpaque,
+                AlphaCutoff = mat.AlphaCutoff,
             });
         }
     }
@@ -884,6 +1034,198 @@ internal static class GltfParser
         };
     }
 
+    private static List<string>? ReadTargetNames(JsonElement el)
+    {
+        if (!el.TryGetProperty("extras", out var ex) || ex.ValueKind != JsonValueKind.Object)
+            return null;
+        if (!ex.TryGetProperty("targetNames", out var tn) || tn.ValueKind != JsonValueKind.Array)
+            return null;
+        var list = new List<string>(tn.GetArrayLength());
+        foreach (var item in tn.EnumerateArray())
+            list.Add(item.ValueKind == JsonValueKind.String ? (item.GetString() ?? string.Empty) : string.Empty);
+        return list;
+    }
+
+    private static Dictionary<int, Vector3>? ReadSparseVec3Deltas(
+        JsonElement root,
+        List<byte[]?> buffers,
+        int accIdx,
+        int expectedCount)
+    {
+        if (!root.TryGetProperty("accessors", out var accs) || (uint)accIdx >= (uint)accs.GetArrayLength())
+            return null;
+
+        var acc = accs[accIdx];
+        int count = acc.TryGetProperty("count", out var cntEl) ? cntEl.GetInt32() : expectedCount;
+        int compType = acc.TryGetProperty("componentType", out var ctEl) ? ctEl.GetInt32() : 5126;
+        bool normalized = acc.TryGetProperty("normalized", out var nEl) && nEl.GetBoolean();
+        int cs = ComponentByteSize(compType);
+        if (cs <= 0) return null;
+
+        Dictionary<int, Vector3>? dict = null;
+
+        // 1. Optional dense base bufferView
+        if (acc.TryGetProperty("bufferView", out var bvProp) &&
+            TryGetBufferView(root, buffers, bvProp.GetInt32(), out var buf, out int bvOff, out _, out int bvStride))
+        {
+            int accOff = acc.TryGetProperty("byteOffset", out var aoEl) ? aoEl.GetInt32() : 0;
+            int baseOff = bvOff + accOff;
+            int elemSize = cs * 3;
+            int stride = bvStride > 0 ? bvStride : elemSize;
+            int n = Math.Min(count, expectedCount);
+            for (int i = 0; i < n; i++)
+            {
+                int p = baseOff + i * stride;
+                if (p < 0 || p + elemSize > buf.Length) break;
+                var v = new Vector3(
+                    ReadFloatComponent(buf, p, compType, normalized),
+                    ReadFloatComponent(buf, p + cs, compType, normalized),
+                    ReadFloatComponent(buf, p + cs * 2, compType, normalized));
+                if (v.LengthSquared() > 1e-10f)
+                {
+                    dict ??= new Dictionary<int, Vector3>();
+                    dict[i] = v;
+                }
+            }
+        }
+
+        // 2. glTF 2.0 accessor.sparse overlay
+        if (acc.TryGetProperty("sparse", out var spEl) && spEl.ValueKind == JsonValueKind.Object &&
+            spEl.TryGetProperty("count", out var spCntEl) &&
+            spEl.TryGetProperty("indices", out var spIdxEl) &&
+            spEl.TryGetProperty("values", out var spValEl))
+        {
+            int spCount = spCntEl.GetInt32();
+            if (spCount > 0 &&
+                spIdxEl.TryGetProperty("bufferView", out var iBvEl) &&
+                spValEl.TryGetProperty("bufferView", out var vBvEl) &&
+                TryGetBufferView(root, buffers, iBvEl.GetInt32(), out var iBuf, out int iBvOff, out _, out int iBvStride) &&
+                TryGetBufferView(root, buffers, vBvEl.GetInt32(), out var vBuf, out int vBvOff, out _, out int vBvStride))
+            {
+                int iCompType = spIdxEl.GetProperty("componentType").GetInt32();
+                int iAccOff = spIdxEl.TryGetProperty("byteOffset", out var iao) ? iao.GetInt32() : 0;
+                int vAccOff = spValEl.TryGetProperty("byteOffset", out var vao) ? vao.GetInt32() : 0;
+                int iElemSize = ComponentByteSize(iCompType);
+                int iStride = iBvStride > 0 ? iBvStride : iElemSize;
+                int vElemSize = cs * 3;
+                int vStride = vBvStride > 0 ? vBvStride : vElemSize;
+
+                for (int k = 0; k < spCount; k++)
+                {
+                    int ip = iBvOff + iAccOff + k * iStride;
+                    int vp = vBvOff + vAccOff + k * vStride;
+                    if (ip < 0 || ip + iElemSize > iBuf.Length || vp < 0 || vp + vElemSize > vBuf.Length)
+                        break;
+
+                    int vertIdx = iCompType switch
+                    {
+                        5121 => iBuf[ip],
+                        5123 => BitConverter.ToUInt16(iBuf, ip),
+                        5125 => (int)BitConverter.ToUInt32(iBuf, ip),
+                        _ => -1,
+                    };
+                    if ((uint)vertIdx >= (uint)expectedCount) continue;
+
+                    var v = new Vector3(
+                        ReadFloatComponent(vBuf, vp, compType, normalized),
+                        ReadFloatComponent(vBuf, vp + cs, compType, normalized),
+                        ReadFloatComponent(vBuf, vp + cs * 2, compType, normalized));
+                    if (v.LengthSquared() > 1e-10f)
+                    {
+                        dict ??= new Dictionary<int, Vector3>(spCount);
+                        dict[vertIdx] = v;
+                    }
+                    else if (dict != null)
+                    {
+                        dict.Remove(vertIdx);
+                    }
+                }
+            }
+        }
+
+        return dict;
+    }
+
+    private static void ApplyVrmExpressionMorphs(
+        JsonElement root,
+        JsonElement nodesEl,
+        Dictionary<(int MeshIdx, int TargetIdx), List<(int VertIdx, Vector3 DPos, Vector3 DNorm, bool HasNorm)>> vrmMorphRefs,
+        Dictionary<string, ShapeKeys.ShapeKeyAccumulator> shapeAccs)
+    {
+        if (!root.TryGetProperty("extensions", out var ext)) return;
+
+        void AddComposite(string exprName, List<(int NodeIdx, int TargetIdx, float Weight)> binds)
+        {
+            if (string.IsNullOrWhiteSpace(exprName) || binds.Count == 0) return;
+            if (shapeAccs.ContainsKey(exprName)) return;
+
+            var acc = new ShapeKeys.ShapeKeyAccumulator(exprName, ShapeKeys.ShapeKeyData.Classify(exprName));
+            foreach (var (nodeIdx, targetIdx, wt) in binds)
+            {
+                if (nodesEl.ValueKind != JsonValueKind.Array || (uint)nodeIdx >= (uint)nodesEl.GetArrayLength())
+                    continue;
+                if (!nodesEl[nodeIdx].TryGetProperty("mesh", out var mp)) continue;
+                int meshIdx = mp.GetInt32();
+                if (!vrmMorphRefs.TryGetValue((meshIdx, targetIdx), out var span)) continue;
+                for (int i = 0; i < span.Count; i++)
+                {
+                    var d = span[i];
+                    acc.AddDelta(d.VertIdx, d.DPos * wt, d.DNorm * wt, d.HasNorm);
+                }
+            }
+            if (acc.Count > 0)
+                shapeAccs[exprName] = acc;
+        }
+
+        // VRM 0.x: extensions.VRM.blendShapeMaster.blendShapeGroups
+        if (ext.TryGetProperty("VRM", out var vrm0) &&
+            vrm0.TryGetProperty("blendShapeMaster", out var bsm) &&
+            bsm.TryGetProperty("blendShapeGroups", out var groups) &&
+            groups.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var g in groups.EnumerateArray())
+            {
+                string name = g.TryGetProperty("name", out var np) ? (np.GetString() ?? string.Empty) : string.Empty;
+                if (!g.TryGetProperty("binds", out var bindsEl) || bindsEl.ValueKind != JsonValueKind.Array) continue;
+                var binds = new List<(int, int, float)>();
+                foreach (var b in bindsEl.EnumerateArray())
+                {
+                    if (!b.TryGetProperty("mesh", out var mp) || !b.TryGetProperty("index", out var ip)) continue;
+                    float wt = b.TryGetProperty("weight", out var wp) ? wp.GetSingle() / 100f : 1f;
+                    if (MathF.Abs(wt) > 1e-4f)
+                        binds.Add((mp.GetInt32(), ip.GetInt32(), wt));
+                }
+                AddComposite(name, binds);
+            }
+        }
+
+        // VRM 1.0: extensions.VRMC_vrm.expressions.{preset, custom}
+        if (ext.TryGetProperty("VRMC_vrm", out var vrm1) &&
+            vrm1.TryGetProperty("expressions", out var exprs))
+        {
+            void ReadDict(JsonElement dictEl)
+            {
+                if (dictEl.ValueKind != JsonValueKind.Object) return;
+                foreach (var prop in dictEl.EnumerateObject())
+                {
+                    if (!prop.Value.TryGetProperty("morphTargetBinds", out var mtb) || mtb.ValueKind != JsonValueKind.Array)
+                        continue;
+                    var binds = new List<(int, int, float)>();
+                    foreach (var b in mtb.EnumerateArray())
+                    {
+                        if (!b.TryGetProperty("node", out var np) || !b.TryGetProperty("index", out var ip)) continue;
+                        float wt = b.TryGetProperty("weight", out var wp) ? wp.GetSingle() : 1f;
+                        if (MathF.Abs(wt) > 1e-4f)
+                            binds.Add((np.GetInt32(), ip.GetInt32(), wt));
+                    }
+                    AddComposite(prop.Name, binds);
+                }
+            }
+            if (exprs.TryGetProperty("preset", out var presetEl)) ReadDict(presetEl);
+            if (exprs.TryGetProperty("custom", out var customEl)) ReadDict(customEl);
+        }
+    }
+
     private static Vector3[] ReadVec3Accessor(JsonElement root, List<byte[]?> buffers, int accIdx, out int count)
     {
         if (!TryGetAccessorSpan(root, buffers, accIdx, out var buf, out int off, out count, out int stride, out int compType, out bool norm, out _))
@@ -961,6 +1303,519 @@ internal static class GltfParser
                 5122 => (uint)Math.Max((int)BitConverter.ToInt16(buf, p), 0),
                 _ => 0u,
             };
+        }
+        return arr;
+    }
+
+    private sealed class GltfSkinContext
+    {
+        public Rigging.SkeletonData Skeleton = new();
+        public List<int[]> SkinJointToBone = new();
+        public bool[] AppliedMeshTransform = Array.Empty<bool>();
+        public bool HasAnySkinnedVertex;
+    }
+
+    private static Matrix4x4 ReadNodeLocalMatrix(JsonElement node)
+    {
+        if (node.TryGetProperty("matrix", out var mProp) && mProp.GetArrayLength() == 16)
+        {
+            return new Matrix4x4(
+                mProp[0].GetSingle(), mProp[1].GetSingle(), mProp[2].GetSingle(), mProp[3].GetSingle(),
+                mProp[4].GetSingle(), mProp[5].GetSingle(), mProp[6].GetSingle(), mProp[7].GetSingle(),
+                mProp[8].GetSingle(), mProp[9].GetSingle(), mProp[10].GetSingle(), mProp[11].GetSingle(),
+                mProp[12].GetSingle(), mProp[13].GetSingle(), mProp[14].GetSingle(), mProp[15].GetSingle());
+        }
+
+        Vector3 t = Vector3.Zero;
+        Quaternion r = Quaternion.Identity;
+        Vector3 s = Vector3.One;
+        if (node.TryGetProperty("translation", out var tp) && tp.GetArrayLength() == 3)
+            t = new Vector3(tp[0].GetSingle(), tp[1].GetSingle(), tp[2].GetSingle());
+        if (node.TryGetProperty("rotation", out var rp) && rp.GetArrayLength() == 4)
+            r = new Quaternion(rp[0].GetSingle(), rp[1].GetSingle(), rp[2].GetSingle(), rp[3].GetSingle());
+        if (node.TryGetProperty("scale", out var sp) && sp.GetArrayLength() == 3)
+            s = new Vector3(sp[0].GetSingle(), sp[1].GetSingle(), sp[2].GetSingle());
+
+        return Matrix4x4.CreateScale(s) * Matrix4x4.CreateFromQuaternion(r) * Matrix4x4.CreateTranslation(t);
+    }
+
+    private static GltfSkinContext? BuildGltfSkinContext(JsonElement root, List<byte[]?> buffers, JsonElement nodesEl)
+    {
+        if (nodesEl.ValueKind != JsonValueKind.Array ||
+            !root.TryGetProperty("skins", out var skinsEl) ||
+            skinsEl.ValueKind != JsonValueKind.Array ||
+            skinsEl.GetArrayLength() == 0)
+            return null;
+
+        int nodeCount = nodesEl.GetArrayLength();
+        var parentNodeOf = new int[nodeCount];
+        Array.Fill(parentNodeOf, -1);
+        var localMats = new Matrix4x4[nodeCount];
+
+        for (int ni = 0; ni < nodeCount; ni++)
+        {
+            var node = nodesEl[ni];
+            localMats[ni] = ReadNodeLocalMatrix(node);
+            if (node.TryGetProperty("children", out var ch) && ch.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var c in ch.EnumerateArray())
+                {
+                    int ci = c.GetInt32();
+                    if ((uint)ci < (uint)nodeCount)
+                        parentNodeOf[ci] = ni;
+                }
+            }
+        }
+
+        // Compute world rest matrices for every glTF node
+        var worldMats = new Matrix4x4[nodeCount];
+        var worldDone = new byte[nodeCount];
+        Matrix4x4 GetWorld(int idx)
+        {
+            if (worldDone[idx] == 2) return worldMats[idx];
+            if (worldDone[idx] == 1) return localMats[idx];
+            worldDone[idx] = 1;
+            int p = parentNodeOf[idx];
+            Matrix4x4 w = (p >= 0 && p < nodeCount) ? localMats[idx] * GetWorld(p) : localMats[idx];
+            worldMats[idx] = w;
+            worldDone[idx] = 2;
+            return w;
+        }
+        for (int ni = 0; ni < nodeCount; ni++) GetWorld(ni);
+
+        // Optional VRM 0.x / 1.0 humanoid bone mapping (nodeIndex -> HumanoidBoneId)
+        var vrmHumanMap = new Dictionary<int, Rigging.HumanoidBoneId>();
+        if (root.TryGetProperty("extensions", out var rootExt))
+        {
+            if (rootExt.TryGetProperty("VRM", out var vrm0) &&
+                vrm0.TryGetProperty("humanoid", out var hum0) &&
+                hum0.TryGetProperty("humanBones", out var hb0) &&
+                hb0.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in hb0.EnumerateArray())
+                {
+                    if (item.TryGetProperty("bone", out var bn) && item.TryGetProperty("node", out var np))
+                    {
+                        var hid = Rigging.SkeletonData.ClassifyVrmBoneName(bn.GetString());
+                        if (hid != Rigging.HumanoidBoneId.None)
+                            vrmHumanMap[np.GetInt32()] = hid;
+                    }
+                }
+            }
+            if (rootExt.TryGetProperty("VRMC_vrm", out var vrm1) &&
+                vrm1.TryGetProperty("humanoid", out var hum1) &&
+                hum1.TryGetProperty("humanBones", out var hb1) &&
+                hb1.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in hb1.EnumerateObject())
+                {
+                    if (prop.Value.TryGetProperty("node", out var np))
+                    {
+                        var hid = Rigging.SkeletonData.ClassifyVrmBoneName(prop.Name);
+                        if (hid != Rigging.HumanoidBoneId.None)
+                            vrmHumanMap[np.GetInt32()] = hid;
+                    }
+                }
+            }
+        }
+
+        // Collect all unique joint nodes across all skins
+        var nodeToBoneIdx = new Dictionary<int, int>();
+        var bonesList = new List<Rigging.SkeletonBone>();
+        var skinJointToBone = new List<int[]>(skinsEl.GetArrayLength());
+
+        foreach (var skinEl in skinsEl.EnumerateArray())
+        {
+            if (!skinEl.TryGetProperty("joints", out var jointsEl) || jointsEl.ValueKind != JsonValueKind.Array)
+            {
+                skinJointToBone.Add(Array.Empty<int>());
+                continue;
+            }
+
+            int jc = jointsEl.GetArrayLength();
+            var jMap = new int[jc];
+            Matrix4x4[]? ibms = skinEl.TryGetProperty("inverseBindMatrices", out var ibmEl)
+                ? ReadMat4Accessor(root, buffers, ibmEl.GetInt32())
+                : null;
+
+            for (int j = 0; j < jc; j++)
+            {
+                int nIdx = jointsEl[j].GetInt32();
+                if ((uint)nIdx >= (uint)nodeCount) { jMap[j] = -1; continue; }
+
+                if (!nodeToBoneIdx.TryGetValue(nIdx, out int bIdx))
+                {
+                    bIdx = bonesList.Count;
+                    nodeToBoneIdx[nIdx] = bIdx;
+                    var node = nodesEl[nIdx];
+                    string name = node.TryGetProperty("name", out var nn) ? (nn.GetString() ?? $"Bone_{bIdx}") : $"Bone_{bIdx}";
+                    Matrix4x4 ibm = (ibms != null && j < ibms.Length)
+                        ? ibms[j]
+                        : (Matrix4x4.Invert(worldMats[nIdx], out var invW) ? invW : Matrix4x4.Identity);
+
+                    bonesList.Add(new Rigging.SkeletonBone
+                    {
+                        Index = bIdx,
+                        Name = name,
+                        InverseBindMatrix = ibm,
+                        IsVisible = true,
+                        IsRotatable = true,
+                        IsMovable = true,
+                        HumanoidId = vrmHumanMap.TryGetValue(nIdx, out var hid) ? hid : Rigging.HumanoidBoneId.None,
+                    });
+                }
+                else if (ibms != null && j < ibms.Length)
+                {
+                    bonesList[bIdx].InverseBindMatrix = ibms[j];
+                }
+                jMap[j] = bIdx;
+            }
+            skinJointToBone.Add(jMap);
+        }
+
+        if (bonesList.Count == 0) return null;
+
+        // Wire parent links & exact rest bind local TRS (baking any non-joint ancestor transform into root bones)
+        foreach (var kv in nodeToBoneIdx)
+        {
+            int nIdx = kv.Key;
+            int bIdx = kv.Value;
+            int pNode = parentNodeOf[nIdx];
+            int pBone = -1;
+            Matrix4x4 parentJointWorld = Matrix4x4.Identity;
+
+            while (pNode >= 0 && pNode < nodeCount)
+            {
+                if (nodeToBoneIdx.TryGetValue(pNode, out int pb))
+                {
+                    pBone = pb;
+                    parentJointWorld = worldMats[pNode];
+                    break;
+                }
+                pNode = parentNodeOf[pNode];
+            }
+
+            var bone = bonesList[bIdx];
+            bone.ParentIndex = pBone;
+            bone.IsMovable = pBone < 0 || bone.HumanoidId == Rigging.HumanoidBoneId.Hips;
+
+            Matrix4x4 relMat = (pBone >= 0 && Matrix4x4.Invert(parentJointWorld, out var invP))
+                ? worldMats[nIdx] * invP
+                : worldMats[nIdx];
+
+            if (Matrix4x4.Decompose(relMat, out var sc, out var rt, out var tr))
+            {
+                bone.BindLocalScale = sc;
+                bone.BindLocalRotation = Quaternion.Normalize(rt);
+                bone.BindLocalPosition = tr;
+            }
+            else
+            {
+                bone.BindLocalPosition = relMat.Translation;
+                bone.BindLocalRotation = Quaternion.Identity;
+                bone.BindLocalScale = Vector3.One;
+            }
+        }
+
+        var skel = new Rigging.SkeletonData
+        {
+            Bones = bonesList.ToArray(),
+            IsRightHandedSource = true,
+        };
+        ParseVrmSpringBones(root, nodesEl, nodeToBoneIdx, skel);
+
+        return new GltfSkinContext
+        {
+            Skeleton = skel,
+            SkinJointToBone = skinJointToBone,
+            AppliedMeshTransform = new bool[bonesList.Count],
+        };
+    }
+
+    private static void ParseVrmSpringBones(
+        JsonElement root,
+        JsonElement nodesEl,
+        Dictionary<int, int> nodeToBoneIdx,
+        Rigging.SkeletonData skel)
+    {
+        if (!root.TryGetProperty("extensions", out var rootExt)) return;
+        _ = nodesEl;
+
+        static float GetF(JsonElement el, string prop, float fb)
+            => el.TryGetProperty(prop, out var v) && v.TryGetSingle(out float f) ? f : fb;
+
+        static Vector3 GetV3(JsonElement el, string prop, Vector3 fb)
+        {
+            if (!el.TryGetProperty(prop, out var v)) return fb;
+            if (v.ValueKind == JsonValueKind.Array && v.GetArrayLength() >= 3)
+                return new Vector3(v[0].GetSingle(), v[1].GetSingle(), v[2].GetSingle());
+            if (v.ValueKind == JsonValueKind.Object)
+                return new Vector3(GetF(v, "x", fb.X), GetF(v, "y", fb.Y), GetF(v, "z", fb.Z));
+            return fb;
+        }
+
+        // VRM 1.0: VRMC_springBone
+        if (rootExt.TryGetProperty("VRMC_springBone", out var sb1) &&
+            sb1.TryGetProperty("springs", out var springs1) &&
+            springs1.ValueKind == JsonValueKind.Array)
+        {
+            var allCols = new List<Rigging.SpringBone.SpringCollider>();
+            if (sb1.TryGetProperty("colliders", out var colsEl) && colsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var ce in colsEl.EnumerateArray())
+                {
+                    if (!ce.TryGetProperty("node", out var np) || !nodeToBoneIdx.TryGetValue(np.GetInt32(), out int bi))
+                    {
+                        allCols.Add(new Rigging.SpringBone.SpringCollider(-1, Vector3.Zero, 0f, Vector3.Zero, false));
+                        continue;
+                    }
+                    if (!ce.TryGetProperty("shape", out var sh))
+                    {
+                        allCols.Add(new Rigging.SpringBone.SpringCollider(-1, Vector3.Zero, 0f, Vector3.Zero, false));
+                        continue;
+                    }
+                    if (sh.TryGetProperty("capsule", out var cap))
+                        allCols.Add(new Rigging.SpringBone.SpringCollider(bi, GetV3(cap, "offset", Vector3.Zero), GetF(cap, "radius", 0f), GetV3(cap, "tail", Vector3.Zero), true));
+                    else if (sh.TryGetProperty("sphere", out var sph))
+                        allCols.Add(new Rigging.SpringBone.SpringCollider(bi, GetV3(sph, "offset", Vector3.Zero), GetF(sph, "radius", 0f), Vector3.Zero, false));
+                    else
+                        allCols.Add(new Rigging.SpringBone.SpringCollider(-1, Vector3.Zero, 0f, Vector3.Zero, false));
+                }
+            }
+
+            var colGroups = new List<Rigging.SpringBone.SpringCollider[]>();
+            if (sb1.TryGetProperty("colliderGroups", out var cgEl) && cgEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var cg in cgEl.EnumerateArray())
+                {
+                    var g = new List<Rigging.SpringBone.SpringCollider>();
+                    if (cg.TryGetProperty("colliders", out var idxs) && idxs.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var idx in idxs.EnumerateArray())
+                        {
+                            if (idx.TryGetInt32(out int ci) && (uint)ci < (uint)allCols.Count && allCols[ci].Radius > 0f)
+                                g.Add(allCols[ci]);
+                        }
+                    }
+                    colGroups.Add(g.ToArray());
+                }
+            }
+
+            var chains = new List<Rigging.SpringBone.SpringChain>();
+            foreach (var sp in springs1.EnumerateArray())
+            {
+                if (!sp.TryGetProperty("joints", out var jEl) || jEl.ValueKind != JsonValueKind.Array) continue;
+                var joints = new List<Rigging.SpringBone.SpringJoint>();
+                foreach (var je in jEl.EnumerateArray())
+                {
+                    if (!je.TryGetProperty("node", out var np) || !nodeToBoneIdx.TryGetValue(np.GetInt32(), out int bi))
+                        continue;
+                    var reach = Rigging.SpringBone.SpringBoneBuilder.ComputeJointReach(skel, bi);
+                    if (reach == null) continue;
+                    joints.Add(new Rigging.SpringBone.SpringJoint(
+                        bi, reach.Value.LocalAxis, reach.Value.Length,
+                        GetF(je, "stiffness", 1f), GetF(je, "dragForce", 0.4f),
+                        GetV3(je, "gravityDir", new Vector3(0f, -1f, 0f)),
+                        GetF(je, "gravityPower", 0f), GetF(je, "hitRadius", 0f), 0f));
+                }
+                if (joints.Count == 0) continue;
+
+                var cList = new List<Rigging.SpringBone.SpringCollider>();
+                if (sp.TryGetProperty("colliderGroups", out var cgs) && cgs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var cgIdx in cgs.EnumerateArray())
+                        if (cgIdx.TryGetInt32(out int gi) && (uint)gi < (uint)colGroups.Count)
+                            cList.AddRange(colGroups[gi]);
+                }
+                chains.Add(new Rigging.SpringBone.SpringChain
+                {
+                    Name = sp.TryGetProperty("name", out var nm) ? (nm.GetString() ?? "Spring") : "Spring",
+                    Joints = joints.ToArray(),
+                    Colliders = cList.ToArray(),
+                });
+            }
+
+            if (chains.Count > 0)
+            {
+                skel.SpringChains = chains.ToArray();
+                skel.SpringColliders = allCols.FindAll(c => c.BoneIndex >= 0 && c.Radius > 0f).ToArray();
+                return;
+            }
+        }
+
+        // VRM 0.x: VRM.secondaryAnimation
+        if (rootExt.TryGetProperty("VRM", out var vrm0) &&
+            vrm0.TryGetProperty("secondaryAnimation", out var sec) &&
+            sec.TryGetProperty("boneGroups", out var bgEl) &&
+            bgEl.ValueKind == JsonValueKind.Array)
+        {
+            var colGroups = new List<Rigging.SpringBone.SpringCollider[]>();
+            var allCols = new List<Rigging.SpringBone.SpringCollider>();
+            if (sec.TryGetProperty("colliderGroups", out var cgEl) && cgEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var cg in cgEl.EnumerateArray())
+                {
+                    var g = new List<Rigging.SpringBone.SpringCollider>();
+                    if (cg.TryGetProperty("node", out var np) && nodeToBoneIdx.TryGetValue(np.GetInt32(), out int bi) &&
+                        cg.TryGetProperty("colliders", out var cols) && cols.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var c in cols.EnumerateArray())
+                        {
+                            float r = GetF(c, "radius", 0f);
+                            if (r > 0f)
+                            {
+                                var sc = new Rigging.SpringBone.SpringCollider(bi, GetV3(c, "offset", Vector3.Zero), r, Vector3.Zero, false);
+                                g.Add(sc);
+                                allCols.Add(sc);
+                            }
+                        }
+                    }
+                    colGroups.Add(g.ToArray());
+                }
+            }
+
+            var children = new List<int>?[skel.Bones.Length];
+            for (int i = 0; i < skel.Bones.Length; i++)
+            {
+                int p = skel.Bones[i].ParentIndex;
+                if (p >= 0 && p < skel.Bones.Length)
+                    (children[p] ??= new List<int>(2)).Add(i);
+            }
+
+            var chains = new List<Rigging.SpringBone.SpringChain>();
+            var q = new Queue<int>();
+            foreach (var bg in bgEl.EnumerateArray())
+            {
+                if (!bg.TryGetProperty("bones", out var bArr) || bArr.ValueKind != JsonValueKind.Array) continue;
+                // Note: VRM 0.x spec typo "stiffiness"
+                float stiff = GetF(bg, "stiffiness", GetF(bg, "stiffness", 1f));
+                float drag = GetF(bg, "dragForce", 0.4f);
+                float gravPow = GetF(bg, "gravityPower", 0f);
+                Vector3 gravDir = GetV3(bg, "gravityDir", new Vector3(0f, -1f, 0f));
+                float hitR = GetF(bg, "hitRadius", 0f);
+
+                var cList = new List<Rigging.SpringBone.SpringCollider>();
+                if (bg.TryGetProperty("colliderGroups", out var cgs) && cgs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var cgIdx in cgs.EnumerateArray())
+                        if (cgIdx.TryGetInt32(out int gi) && (uint)gi < (uint)colGroups.Count)
+                            cList.AddRange(colGroups[gi]);
+                }
+                var colArr = cList.ToArray();
+
+                foreach (var bn in bArr.EnumerateArray())
+                {
+                    if (!bn.TryGetInt32(out int ni) || !nodeToBoneIdx.TryGetValue(ni, out int rootBi))
+                        continue;
+                    var joints = new List<Rigging.SpringBone.SpringJoint>();
+                    q.Clear();
+                    q.Enqueue(rootBi);
+                    while (q.Count > 0 && joints.Count < skel.Bones.Length)
+                    {
+                        int bi = q.Dequeue();
+                        var reach = Rigging.SpringBone.SpringBoneBuilder.ComputeJointReach(skel, bi);
+                        if (reach != null)
+                        {
+                            joints.Add(new Rigging.SpringBone.SpringJoint(
+                                bi, reach.Value.LocalAxis, reach.Value.Length,
+                                stiff, drag, gravDir, gravPow, hitR, 0f));
+                        }
+                        var kids = children[bi];
+                        if (kids != null)
+                            for (int k = 0; k < kids.Count; k++) q.Enqueue(kids[k]);
+                    }
+                    if (joints.Count > 0)
+                    {
+                        chains.Add(new Rigging.SpringBone.SpringChain
+                        {
+                            Name = skel.Bones[rootBi].Name,
+                            Joints = joints.ToArray(),
+                            Colliders = colArr,
+                        });
+                    }
+                }
+            }
+
+            if (chains.Count > 0)
+            {
+                skel.SpringChains = chains.ToArray();
+                skel.SpringColliders = allCols.ToArray();
+            }
+        }
+    }
+
+    private static Matrix4x4[] ReadMat4Accessor(JsonElement root, List<byte[]?> buffers, int accIdx)
+    {
+        if (!TryGetAccessorSpan(root, buffers, accIdx, out var buf, out int off, out int count, out int stride, out int compType, out bool norm, out _))
+            return Array.Empty<Matrix4x4>();
+
+        int cs = ComponentByteSize(compType);
+        var arr = new Matrix4x4[count];
+        for (int i = 0; i < count; i++)
+        {
+            int p = off + i * stride;
+            arr[i] = new Matrix4x4(
+                ReadFloatComponent(buf, p + cs * 0, compType, norm),
+                ReadFloatComponent(buf, p + cs * 1, compType, norm),
+                ReadFloatComponent(buf, p + cs * 2, compType, norm),
+                ReadFloatComponent(buf, p + cs * 3, compType, norm),
+                ReadFloatComponent(buf, p + cs * 4, compType, norm),
+                ReadFloatComponent(buf, p + cs * 5, compType, norm),
+                ReadFloatComponent(buf, p + cs * 6, compType, norm),
+                ReadFloatComponent(buf, p + cs * 7, compType, norm),
+                ReadFloatComponent(buf, p + cs * 8, compType, norm),
+                ReadFloatComponent(buf, p + cs * 9, compType, norm),
+                ReadFloatComponent(buf, p + cs * 10, compType, norm),
+                ReadFloatComponent(buf, p + cs * 11, compType, norm),
+                ReadFloatComponent(buf, p + cs * 12, compType, norm),
+                ReadFloatComponent(buf, p + cs * 13, compType, norm),
+                ReadFloatComponent(buf, p + cs * 14, compType, norm),
+                ReadFloatComponent(buf, p + cs * 15, compType, norm));
+        }
+        return arr;
+    }
+
+    private static (int B0, int B1, int B2, int B3)[] ReadJointsAccessor(JsonElement root, List<byte[]?> buffers, int accIdx, int expectedCount)
+    {
+        if (!TryGetAccessorSpan(root, buffers, accIdx, out var buf, out int off, out int count, out int stride, out int compType, out _, out _))
+            return Array.Empty<(int, int, int, int)>();
+
+        int cs = ComponentByteSize(compType);
+        int n = Math.Min(count, expectedCount);
+        var arr = new (int, int, int, int)[n];
+        int ReadIdx(int p) => compType switch
+        {
+            5121 => buf[p],
+            5123 => BitConverter.ToUInt16(buf, p),
+            5125 => (int)BitConverter.ToUInt32(buf, p),
+            _ => 0,
+        };
+        for (int i = 0; i < n; i++)
+        {
+            int p = off + i * stride;
+            if (p < 0 || p + cs * 4 > buf.Length) break;
+            arr[i] = (ReadIdx(p), ReadIdx(p + cs), ReadIdx(p + cs * 2), ReadIdx(p + cs * 3));
+        }
+        return arr;
+    }
+
+    private static Vector4[] ReadWeightsAccessor(JsonElement root, List<byte[]?> buffers, int accIdx, int expectedCount)
+    {
+        if (!TryGetAccessorSpan(root, buffers, accIdx, out var buf, out int off, out int count, out int stride, out int compType, out bool norm, out _))
+            return Array.Empty<Vector4>();
+
+        int cs = ComponentByteSize(compType);
+        int n = Math.Min(count, expectedCount);
+        var arr = new Vector4[n];
+        for (int i = 0; i < n; i++)
+        {
+            int p = off + i * stride;
+            if (p < 0 || p + cs * 4 > buf.Length) break;
+            arr[i] = new Vector4(
+                ReadFloatComponent(buf, p, compType, norm),
+                ReadFloatComponent(buf, p + cs, compType, norm),
+                ReadFloatComponent(buf, p + cs * 2, compType, norm),
+                ReadFloatComponent(buf, p + cs * 3, compType, norm));
         }
         return arr;
     }

@@ -68,11 +68,11 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
     }
     private D3DPrimitiveShapeKind shapeKind = D3DPrimitiveShapeKind.Cube;
 
-    [Display(GroupName = "図形設定", Name = "分割数 (横/円周)", Description = "球・円・円柱・円錐・トーラスの水平セグメント数です。")]
+    [Display(GroupName = "図形設定", Name = "横分割数", Description = "球・円・円柱・円錐・トーラスの水平セグメント数です。")]
     [AnimationSlider("F0", "", 3, 64)]
     public Animation Segments { get; } = new Animation(24, 3, 64);
 
-    [Display(GroupName = "図形設定", Name = "分割数 (縦/チューブ)", Description = "UV球のリング数・トーラスの断面セグメント数です。")]
+    [Display(GroupName = "図形設定", Name = "縦分割数", Description = "UV球のリング数・トーラスの断面セグメント数です。")]
     [AnimationSlider("F0", "", 3, 48)]
     public Animation Rings { get; } = new Animation(16, 3, 48);
 
@@ -126,17 +126,17 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
     }
     private BezierCurveLineStyle bezierLineStyle = BezierCurveLineStyle.Tube3D;
 
-    [Display(GroupName = "3Dベジェ曲線", Name = "断面角数 (ポリゴン)")]
+    [Display(GroupName = "3Dベジェ曲線", Name = "断面角数")]
     [AnimationSlider("F0", "角", 3, 64)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.BezierCurve)]
     public Animation BezierSides { get; } = new Animation(12, 3, 64);
 
-    [Display(GroupName = "3Dベジェ曲線", Name = "曲線分割数 (解像度)")]
+    [Display(GroupName = "3Dベジェ曲線", Name = "曲線分割数")]
     [AnimationSlider("F0", "", 2, 64)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.BezierCurve)]
     public Animation BezierResolution { get; } = new Animation(16, 2, 64);
 
-    [Display(GroupName = "3Dベジェ曲線", Name = "線を閉じる (ループ)")]
+    [Display(GroupName = "3Dベジェ曲線", Name = "線を閉じる")]
     [ToggleSlider]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.BezierCurve)]
     public bool BezierClosed
@@ -213,32 +213,32 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseScaleZ { get; } = new Animation(3.0, 0.05, 100);
 
-    [Display(GroupName = "3Dノイズ", Name = "複雑度 (オクターブ)")]
+    [Display(GroupName = "3Dノイズ", Name = "複雑度")]
     [AnimationSlider("F1", "", 1, 8)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseComplexity { get; } = new Animation(4.0, 1, 8);
 
-    [Display(GroupName = "3Dノイズ", Name = "しきい値 (Threshold)")]
+    [Display(GroupName = "3Dノイズ", Name = "しきい値")]
     [AnimationSlider("F2", "", 0, 1)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseThreshold { get; } = new Animation(0.42, 0, 1);
 
-    [Display(GroupName = "3Dノイズ", Name = "滑らかさ (Softness)")]
+    [Display(GroupName = "3Dノイズ", Name = "滑らかさ")]
     [AnimationSlider("F2", "", 0.01, 1)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseSoftness { get; } = new Animation(0.25, 0.005, 1);
 
-    [Display(GroupName = "3Dノイズ", Name = "密度 (Density)")]
+    [Display(GroupName = "3Dノイズ", Name = "密度")]
     [AnimationSlider("F2", "", 0.05, 8)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseDensity { get; } = new Animation(2.0, 0.05, 20);
 
-    [Display(GroupName = "3Dノイズ", Name = "凹凸強さ (Surface3D)")]
+    [Display(GroupName = "3Dノイズ", Name = "凹凸強さ")]
     [AnimationSlider("F2", "", -2, 2)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseBumpStrength { get; } = new Animation(0.45, -5, 5);
 
-    [Display(GroupName = "3Dノイズ", Name = "品質 (レイステップ)")]
+    [Display(GroupName = "3Dノイズ", Name = "品質")]
     [AnimationSlider("F0", "", 16, 128)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseStepCount { get; } = new Animation(48, 16, 128);
@@ -258,7 +258,7 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseOffsetZ { get; } = new Animation(0.0, -1000, 1000);
 
-    [Display(GroupName = "3Dノイズ", Name = "展開 / 時間 (Evolution)")]
+    [Display(GroupName = "3Dノイズ", Name = "展開 (時間)")]
     [AnimationSlider("F2", "", -20, 20)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseEvolution { get; } = new Animation(0.0, -1000, 1000);
@@ -278,7 +278,7 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
     }
     private bool noiseInvert;
 
-    [Display(GroupName = "3Dノイズ", Name = "カラー 1 (低密度)")]
+    [Display(GroupName = "3Dノイズ", Name = "カラー1")]
     [ColorPicker]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Color NoiseColorA
@@ -288,12 +288,12 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
     }
     private Color noiseColorA = Color.FromRgb(200, 200, 200);
 
-    [Display(GroupName = "3Dノイズ", Name = "カラー 1 不透明度 (Alpha)")]
+    [Display(GroupName = "3Dノイズ", Name = "カラー1不透明度")]
     [AnimationSlider("F1", "%", 0, 100)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseColorAAlpha { get; } = new Animation(100.0, 0, 100);
 
-    [Display(GroupName = "3Dノイズ", Name = "カラー 2 (高密度)")]
+    [Display(GroupName = "3Dノイズ", Name = "カラー2")]
     [ColorPicker]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Color NoiseColorB
@@ -303,7 +303,7 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
     }
     private Color noiseColorB = Color.FromRgb(255, 255, 255);
 
-    [Display(GroupName = "3Dノイズ", Name = "カラー 2 不透明度 (Alpha)")]
+    [Display(GroupName = "3Dノイズ", Name = "カラー2不透明度")]
     [AnimationSlider("F1", "%", 0, 100)]
     [ShowPropertyEditorWhen(nameof(ShapeKind), D3DPrimitiveShapeKind.Noise3D)]
     public Animation NoiseColorBAlpha { get; } = new Animation(100.0, 0, 100);
@@ -350,19 +350,19 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
     }
     private Color baseColor = Colors.White;
 
-    [Display(GroupName = "マテリアル", Name = "金属度 (Metallic)")]
+    [Display(GroupName = "マテリアル", Name = "金属度")]
     [AnimationSlider("F2", "", 0, 1)]
     public Animation Metallic { get; } = new Animation(0.0, 0, 1);
 
-    [Display(GroupName = "マテリアル", Name = "粗さ (Roughness)")]
+    [Display(GroupName = "マテリアル", Name = "粗さ")]
     [AnimationSlider("F2", "", 0.04, 1)]
     public Animation Roughness { get; } = new Animation(0.5, 0.04, 1);
 
-    [Display(GroupName = "マテリアル", Name = "透過 (Transmission)")]
+    [Display(GroupName = "マテリアル", Name = "透過")]
     [AnimationSlider("F2", "", 0, 1)]
     public Animation Transmission { get; } = new Animation(0.0, 0, 1);
 
-    [Display(GroupName = "マテリアル", Name = "屈折率 (IOR)")]
+    [Display(GroupName = "マテリアル", Name = "屈折率")]
     [AnimationSlider("F2", "", 1.0, 2.5)]
     public Animation Ior { get; } = new Animation(1.45, 1.0, 2.5);
 
@@ -403,6 +403,204 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
         set => Set(ref modifierStackData, value ?? string.Empty);
     }
     private string modifierStackData = string.Empty;
+
+    [Browsable(false)]
+    public string PartVisibilityData
+    {
+        get => partVisibilityData;
+        set => Set(ref partVisibilityData, value ?? string.Empty);
+    }
+    private string partVisibilityData = string.Empty;
+
+    [Browsable(false)]
+    public string CustomRigData
+    {
+        get => customRigData;
+        set
+        {
+            string next = value ?? string.Empty;
+            if (Set(ref customRigData, next))
+            {
+                _cachedRigStore = null;
+                _cachedEffectiveSkel = null;
+            }
+        }
+    }
+    private string customRigData = string.Empty;
+
+    [Browsable(false)]
+    public string BonePoseTimelineData
+    {
+        get => bonePoseTimelineData;
+        set
+        {
+            string next = value ?? string.Empty;
+            if (Set(ref bonePoseTimelineData, next))
+                _cachedPose = null;
+        }
+    }
+    private string bonePoseTimelineData = string.Empty;
+
+    [Display(GroupName = "ボーン・モーション (リグ)", Name = "ポーズ適用率", Description = "ボーンポーズ全体のブレンド強さです（0%=元ポーズ、100%=完全適用）。")]
+    [AnimationSlider("F0", "%", 0, 100)]
+    public Animation RigPoseWeight { get; } = new Animation(100.0, 0.0, 100.0);
+
+    [Display(GroupName = "ボーン・モーション (リグ)", Description = "追加したボーン・2ボーンIKの回転・移動をYMM4のアニメーションスライダーで制御します。")]
+    [Rigging.BonePoseStackEditor]
+    public System.Collections.Immutable.ImmutableList<Rigging.BoneTrackEntry> BoneTracks
+    {
+        get => boneTracks;
+        set => Set(ref boneTracks, value ?? System.Collections.Immutable.ImmutableList<Rigging.BoneTrackEntry>.Empty);
+    }
+    private System.Collections.Immutable.ImmutableList<Rigging.BoneTrackEntry> boneTracks = System.Collections.Immutable.ImmutableList<Rigging.BoneTrackEntry>.Empty;
+
+    private sealed record CachedRigStoreEntry(string Raw, Rigging.CustomRigStore Store);
+    private sealed record CachedEffectiveSkelEntry(string Raw, Rigging.SkeletonData? BaseSkel, int VertCount, Rigging.SkeletonData? Effective);
+    private sealed record CachedBonePoseEntry(string Raw, Rigging.BonePoseTimeline Timeline);
+    private volatile CachedRigStoreEntry? _cachedRigStore;
+    private volatile CachedEffectiveSkelEntry? _cachedEffectiveSkel;
+    private volatile CachedBonePoseEntry? _cachedPose;
+
+    public Rigging.CustomRigStore GetParsedCustomRigStore()
+    {
+        string raw = customRigData ?? string.Empty;
+        var cached = _cachedRigStore;
+        if (cached == null || !string.Equals(cached.Raw, raw, StringComparison.Ordinal))
+        {
+            cached = new CachedRigStoreEntry(raw, Rigging.CustomRigStore.Deserialize(raw));
+            _cachedRigStore = cached;
+        }
+        return cached.Store;
+    }
+
+    public Rigging.SkeletonData? ResolveEffectiveSkeleton(
+        Rigging.SkeletonData? baseSkel,
+        ModelVertex[]? vertices = null,
+        uint[]? indices = null)
+    {
+        string raw = customRigData ?? string.Empty;
+        if (string.IsNullOrEmpty(raw))
+            return baseSkel;
+
+        int vCount = vertices?.Length ?? 0;
+        var cached = _cachedEffectiveSkel;
+        if (cached != null &&
+            string.Equals(cached.Raw, raw, StringComparison.Ordinal) &&
+            ReferenceEquals(cached.BaseSkel, baseSkel) &&
+            (vCount == 0 || cached.VertCount == vCount))
+        {
+            return cached.Effective;
+        }
+
+        var store = GetParsedCustomRigStore();
+        var eff = store.ResolveEffectiveSkeleton(baseSkel, vertices, indices);
+        _cachedEffectiveSkel = new CachedEffectiveSkelEntry(raw, baseSkel, vCount, eff);
+        return eff;
+    }
+
+    public Rigging.BonePoseTimeline GetParsedBonePoseTimeline()
+    {
+        string raw = bonePoseTimelineData ?? string.Empty;
+        var cached = _cachedPose;
+        if (cached == null || !string.Equals(cached.Raw, raw, StringComparison.Ordinal))
+        {
+            cached = new CachedBonePoseEntry(raw, Rigging.BonePoseTimeline.Deserialize(raw));
+            _cachedPose = cached;
+        }
+        return cached.Timeline;
+    }
+
+    public Rigging.BonePoseTimeline CloneBonePoseTimeline()
+        => Rigging.BonePoseTimeline.Deserialize(bonePoseTimelineData);
+
+    public void EvaluateRigState(
+        long frame,
+        long length,
+        int fps,
+        Rigging.SkeletonData? skeleton,
+        ShapeKeys.ShapeKeyData[]? availableKeys,
+        out System.Collections.Generic.Dictionary<string, Rigging.BoneLocalTransform>? bonePose,
+        out float rigWeight,
+        out System.Collections.Generic.List<(string Name, float Weight)>? mergedShapeWeights)
+        => EvaluateRigStateWithLiveOverrides(frame, length, fps, skeleton, availableKeys, null, out bonePose, out rigWeight, out mergedShapeWeights);
+
+    public void EvaluateRigStateWithLiveOverrides(
+        long frame,
+        long length,
+        int fps,
+        Rigging.SkeletonData? skeleton,
+        ShapeKeys.ShapeKeyData[]? availableKeys,
+        System.Collections.Generic.IReadOnlyDictionary<string, Rigging.BoneLocalTransform>? liveOverrides,
+        out System.Collections.Generic.Dictionary<string, Rigging.BoneLocalTransform>? bonePose,
+        out float rigWeight,
+        out System.Collections.Generic.List<(string Name, float Weight)>? mergedShapeWeights)
+    {
+        bonePose = null;
+        mergedShapeWeights = null;
+        rigWeight = Math.Clamp((float)(RigPoseWeight.GetValue(frame, length, fps) / 100.0), 0f, 1f);
+        if (skeleton == null) return;
+
+        if (!string.IsNullOrEmpty(bonePoseTimelineData))
+        {
+            var tl = GetParsedBonePoseTimeline();
+            if (tl.HasAnyPose)
+            {
+                bonePose ??= new System.Collections.Generic.Dictionary<string, Rigging.BoneLocalTransform>(StringComparer.Ordinal);
+                tl.Evaluate(frame, bonePose);
+            }
+        }
+
+        System.Collections.Generic.HashSet<string>? uiBoneNames = null;
+        if (boneTracks.Count > 0)
+        {
+            uiBoneNames = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < boneTracks.Count; i++)
+            {
+                var tr = boneTracks[i];
+                if (tr != null && !string.IsNullOrEmpty(tr.BoneName))
+                    uiBoneNames.Add(tr.BoneName);
+            }
+        }
+
+        if (liveOverrides is { Count: > 0 })
+        {
+            foreach (var kv in liveOverrides)
+            {
+                if (uiBoneNames != null && uiBoneNames.Contains(kv.Key))
+                    continue;
+                bonePose ??= new System.Collections.Generic.Dictionary<string, Rigging.BoneLocalTransform>(StringComparer.Ordinal);
+                if (kv.Value.IsIdentity) bonePose.Remove(kv.Key);
+                else bonePose[kv.Key] = kv.Value;
+            }
+        }
+
+        if (boneTracks.Count > 0)
+        {
+            for (int i = 0; i < boneTracks.Count; i++)
+            {
+                var tr = boneTracks[i];
+                if (tr == null || !tr.IsEnabled || string.IsNullOrEmpty(tr.BoneName)) continue;
+                var lt = (liveOverrides != null && liveOverrides.TryGetValue(tr.BoneName, out var ov))
+                    ? ov
+                    : tr.EvaluateLocalTransform(frame, length, fps);
+                if (lt.IsIdentity) continue;
+                bonePose ??= new System.Collections.Generic.Dictionary<string, Rigging.BoneLocalTransform>(StringComparer.Ordinal);
+                if (bonePose.TryGetValue(tr.BoneName, out var existing))
+                {
+                    var p = (existing.HasPosition ? existing.PositionDelta : System.Numerics.Vector3.Zero)
+                          + (lt.HasPosition ? lt.PositionDelta : System.Numerics.Vector3.Zero);
+                    var r = System.Numerics.Quaternion.Normalize(
+                        (existing.HasRotation ? existing.RotationDelta : System.Numerics.Quaternion.Identity)
+                        * (lt.HasRotation ? lt.RotationDelta : System.Numerics.Quaternion.Identity));
+                    bonePose[tr.BoneName] = Rigging.BoneLocalTransform.FromPose(p, r);
+                }
+                else
+                {
+                    bonePose[tr.BoneName] = lt;
+                }
+            }
+        }
+    }
 
     [Browsable(false)]
     public bool NormalizeSize => ShapeKind != D3DPrimitiveShapeKind.BezierCurve;
@@ -568,6 +766,9 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
         yield return NoiseColorAAlpha;
         yield return NoiseColorBAlpha;
         yield return NoiseEmissionStrength;
+        yield return RigPoseWeight;
+        foreach (var bt in BoneTracks)
+            yield return bt;
     }
 
     protected override void LoadSharedData(SharedDataStore store)
@@ -606,6 +807,11 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
         public bool CullBackface { get; set; } = false;
         public string EmbeddedMeshData { get; set; } = string.Empty;
         public string ModifierStackData { get; set; } = string.Empty;
+        public string PartVisibilityData { get; set; } = string.Empty;
+        public string CustomRigData { get; set; } = string.Empty;
+        public string BonePoseTimelineData { get; set; } = string.Empty;
+        public Animation RigPoseWeight { get; } = new Animation(100.0, 0.0, 100.0);
+        public List<Rigging.BoneTrackEntry> BoneTracks { get; set; } = new();
 
         public BezierCurveInterpolation BezierInterpolation { get; set; } = BezierCurveInterpolation.CubicBezier;
         public BezierCurveLineStyle BezierLineStyle { get; set; } = BezierCurveLineStyle.Tube3D;
@@ -667,6 +873,13 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
             CullBackface = p.CullBackface;
             EmbeddedMeshData = p.EmbeddedMeshData;
             ModifierStackData = p.ModifierStackData;
+            PartVisibilityData = p.PartVisibilityData;
+            CustomRigData = p.CustomRigData;
+            BonePoseTimelineData = p.BonePoseTimelineData;
+            RigPoseWeight.CopyFrom(p.RigPoseWeight);
+            BoneTracks = new List<Rigging.BoneTrackEntry>(p.BoneTracks.Count);
+            foreach (var bt in p.BoneTracks)
+                BoneTracks.Add(bt.Clone());
 
             BezierInterpolation = p.BezierInterpolation;
             BezierLineStyle = p.BezierLineStyle;
@@ -728,6 +941,17 @@ internal class D3DPrimitiveShapeParameter : ShapeParameterBase, ID3DModelTransfo
             p.CullBackface = CullBackface;
             p.EmbeddedMeshData = EmbeddedMeshData;
             p.ModifierStackData = ModifierStackData;
+            p.PartVisibilityData = PartVisibilityData ?? string.Empty;
+            p.CustomRigData = CustomRigData ?? string.Empty;
+            p.BonePoseTimelineData = BonePoseTimelineData ?? string.Empty;
+            p.RigPoseWeight.CopyFrom(RigPoseWeight);
+            var btBuilder = System.Collections.Immutable.ImmutableList.CreateBuilder<Rigging.BoneTrackEntry>();
+            if (BoneTracks != null)
+            {
+                foreach (var bt in BoneTracks)
+                    btBuilder.Add(bt.Clone());
+            }
+            p.BoneTracks = btBuilder.ToImmutable();
 
             p.BezierInterpolation = BezierInterpolation;
             p.BezierLineStyle = BezierLineStyle;

@@ -131,6 +131,8 @@ internal static class FbxParser
         var vertices = new List<ModelVertex>(4096);
         var indices = new List<uint>(8192);
         var parts = new List<ParsedModelPart>();
+        var shapeAccs = new Dictionary<string, ShapeKeys.ShapeKeyAccumulator>(StringComparer.Ordinal);
+        var skinCtx = new FbxSkinContext();
 
         foreach (var (id, node) in objects)
         {
@@ -143,9 +145,9 @@ internal static class FbxParser
                 {
                     Matrix4x4 world = GeometricMatrix(node) * GetWorldMatrix(id, objects, parentsOf, worldCache) * axisMatrix;
                     AppendGeometry(
-                        geometry, id, world,
-                        objects, childrenOf, propertiesOf, baseDir, fullPath,
-                        vertices, indices, parts);
+                        geometry, childId, id, world, axisMatrix,
+                        objects, childrenOf, parentsOf, propertiesOf, worldCache, baseDir, fullPath,
+                        vertices, indices, parts, shapeAccs, skinCtx);
                 }
             }
         }
@@ -155,6 +157,8 @@ internal static class FbxParser
         var vertArr = vertices.ToArray();
         var idxArr = indices.ToArray();
         ModelLoadHelper.CalculateBounds(vertArr, out var bMin, out var bMax, out var center, out float scale);
+        var shapeKeys = ShapeKeys.ShapeKeyAccumulator.BuildAll(shapeAccs, vertArr.Length);
+        var skeleton = skinCtx.BuildSkeleton(vertArr.Length, objects, parentsOf, worldCache, axisMatrix);
 
         return new ParsedModel
         {
@@ -165,6 +169,8 @@ internal static class FbxParser
             BoundsMax = bMax,
             ModelCenter = center,
             ModelScale = scale,
+            ShapeKeys = shapeKeys.Length > 0 ? shapeKeys : null,
+            Skeleton = skeleton,
         };
     }
 
@@ -524,16 +530,22 @@ internal static class FbxParser
 
     private static void AppendGeometry(
         FbxNode geometry,
+        long geometryId,
         long modelId,
         in Matrix4x4 world,
+        in Matrix4x4 axisMatrix,
         Dictionary<long, FbxNode> objects,
         Dictionary<long, List<long>> childrenOf,
+        Dictionary<long, List<long>> parentsOf,
         Dictionary<long, List<(long Child, string Property)>> propertiesOf,
+        Dictionary<long, Matrix4x4> worldCache,
         string baseDir,
         string modelFullPath,
         List<ModelVertex> vertices,
         List<uint> indices,
-        List<ParsedModelPart> parts)
+        List<ParsedModelPart> parts,
+        Dictionary<string, ShapeKeys.ShapeKeyAccumulator> shapeAccs,
+        FbxSkinContext skinCtx)
     {
         double[] positions = geometry.DoublesOf("Vertices");
         int[] polygons = geometry.IntegersOf("PolygonVertexIndex");
@@ -598,6 +610,9 @@ internal static class FbxParser
         }
 
         var dedup = new Dictionary<(int pt, int nIdx, int uvIdx), uint>();
+        bool hasBlendShapes = HasFbxBlendShapeDeformer(geometryId, objects, childrenOf);
+        bool hasSkin = HasFbxSkinDeformer(geometryId, objects, childrenOf);
+        List<int>[]? cpToVerts = (hasBlendShapes || hasSkin) ? new List<int>[pointCount] : null;
 
         foreach (var (slot, triCorners) in groups)
         {
@@ -608,9 +623,9 @@ internal static class FbxParser
 
             for (int c = 0; c + 2 < triCorners.Count; c += 3)
             {
-                uint i0 = GetOrAddFbxVertex(triCorners[c], world, normalMat, positions, normals, uvs, dedup, vertices);
-                uint i1 = GetOrAddFbxVertex(triCorners[c + 1], world, normalMat, positions, normals, uvs, dedup, vertices);
-                uint i2 = GetOrAddFbxVertex(triCorners[c + 2], world, normalMat, positions, normals, uvs, dedup, vertices);
+                uint i0 = GetOrAddFbxVertex(triCorners[c], world, normalMat, positions, normals, uvs, dedup, vertices, cpToVerts);
+                uint i1 = GetOrAddFbxVertex(triCorners[c + 1], world, normalMat, positions, normals, uvs, dedup, vertices, cpToVerts);
+                uint i2 = GetOrAddFbxVertex(triCorners[c + 2], world, normalMat, positions, normals, uvs, dedup, vertices, cpToVerts);
 
                 indices.Add(i0); indices.Add(i1); indices.Add(i2);
 
@@ -626,7 +641,328 @@ internal static class FbxParser
             }
 
             int idxCount = indices.Count - startIdxOffset;
-            BuildFbxPart(slot, matSlots, objects, childrenOf, propertiesOf, baseDir, modelFullPath, startIdxOffset, idxCount, parts);
+            string fbxModelName = objects.TryGetValue(modelId, out var mNode) ? CleanFbxLabel(mNode.Text(1)) : string.Empty;
+            BuildFbxPart(slot, matSlots, objects, childrenOf, propertiesOf, baseDir, modelFullPath, fbxModelName, startIdxOffset, idxCount, parts);
+        }
+
+        if (hasBlendShapes && cpToVerts != null)
+        {
+            ExtractFbxBlendShapes(geometryId, in world, in normalMat, objects, childrenOf, cpToVerts, shapeAccs);
+        }
+
+        if (hasSkin && cpToVerts != null)
+        {
+            ExtractFbxSkin(geometryId, in axisMatrix, objects, childrenOf, parentsOf, worldCache, cpToVerts, skinCtx);
+        }
+    }
+
+    private sealed class FbxSkinContext
+    {
+        public readonly Dictionary<long, int> BoneIdToIndex = new();
+        public readonly List<long> IndexToBoneId = new();
+        public readonly List<Matrix4x4> BindWorldMats = new();
+        public readonly Dictionary<int, Rigging.VertexSkinData> VertexWeights = new();
+
+        public int RegisterBone(long boneId, in Matrix4x4 bindWorld)
+        {
+            if (BoneIdToIndex.TryGetValue(boneId, out int idx))
+            {
+                return idx;
+            }
+            idx = IndexToBoneId.Count;
+            BoneIdToIndex[boneId] = idx;
+            IndexToBoneId.Add(boneId);
+            BindWorldMats.Add(bindWorld);
+            return idx;
+        }
+
+        public void AddVertexWeight(int vertIdx, int boneIdx, float weight)
+        {
+            if (weight <= 1e-6f || boneIdx < 0) return;
+            VertexWeights.TryGetValue(vertIdx, out var sw);
+            sw.AddWeight(boneIdx, weight);
+            VertexWeights[vertIdx] = sw;
+        }
+
+        public Rigging.SkeletonData? BuildSkeleton(
+            int totalVertices,
+            Dictionary<long, FbxNode> objects,
+            Dictionary<long, List<long>> parentsOf,
+            Dictionary<long, Matrix4x4> worldCache,
+            in Matrix4x4 axisMatrix)
+        {
+            if (IndexToBoneId.Count == 0 || VertexWeights.Count == 0)
+                return null;
+
+            // Ensure parent chain of bone Model nodes is included
+            for (int i = 0; i < IndexToBoneId.Count; i++)
+            {
+                long curId = IndexToBoneId[i];
+                if (!parentsOf.TryGetValue(curId, out var ps)) continue;
+                foreach (long pId in ps)
+                {
+                    if (!objects.TryGetValue(pId, out var pn) || pn.Name != "Model") continue;
+                    string nodeType = pn.Text(2);
+                    if (nodeType is "LimbNode" or "Null" or "Root" && !BoneIdToIndex.ContainsKey(pId))
+                    {
+                        Matrix4x4 pWorld = GetWorldMatrix(pId, objects, parentsOf, worldCache) * axisMatrix;
+                        RegisterBone(pId, in pWorld);
+                    }
+                    break;
+                }
+            }
+
+            int boneCount = IndexToBoneId.Count;
+            var bones = new Rigging.SkeletonBone[boneCount];
+            for (int i = 0; i < boneCount; i++)
+            {
+                long bid = IndexToBoneId[i];
+                string name = objects.TryGetValue(bid, out var bn) ? CleanFbxLabel(bn.Text(1)) : $"Bone_{i}";
+                Matrix4x4 bindW = BindWorldMats[i];
+                Matrix4x4 ibm = Matrix4x4.Invert(bindW, out var invW) ? invW : Matrix4x4.Identity;
+
+                int pIdx = -1;
+                if (parentsOf.TryGetValue(bid, out var ps))
+                {
+                    foreach (long pid in ps)
+                    {
+                        if (BoneIdToIndex.TryGetValue(pid, out int pb))
+                        {
+                            pIdx = pb;
+                            break;
+                        }
+                    }
+                }
+
+                Matrix4x4 localMat = (pIdx >= 0 && Matrix4x4.Invert(BindWorldMats[pIdx], out var invP))
+                    ? bindW * invP
+                    : bindW;
+
+                Vector3 lPos;
+                Quaternion lRot;
+                Vector3 lScale;
+                if (Matrix4x4.Decompose(localMat, out var sc, out var rt, out var tr))
+                {
+                    lPos = tr;
+                    lRot = Quaternion.Normalize(rt);
+                    lScale = sc;
+                }
+                else
+                {
+                    lPos = localMat.Translation;
+                    lRot = Quaternion.Identity;
+                    lScale = Vector3.One;
+                }
+
+                bones[i] = new Rigging.SkeletonBone
+                {
+                    Index = i,
+                    Name = name,
+                    ParentIndex = pIdx,
+                    BindLocalPosition = lPos,
+                    BindLocalRotation = lRot,
+                    BindLocalScale = lScale,
+                    InverseBindMatrix = ibm,
+                    IsVisible = true,
+                    IsRotatable = true,
+                    IsMovable = pIdx < 0,
+                };
+            }
+
+            var weightsArr = new Rigging.VertexSkinData[totalVertices];
+            foreach (var kv in VertexWeights)
+            {
+                if ((uint)kv.Key < (uint)totalVertices)
+                {
+                    var sw = kv.Value;
+                    sw.Normalize();
+                    weightsArr[kv.Key] = sw;
+                }
+            }
+
+            var skel = new Rigging.SkeletonData
+            {
+                Bones = bones,
+                VertexWeights = weightsArr,
+                IsRightHandedSource = true,
+            };
+            skel.FinalizeSkeleton();
+            return skel;
+        }
+    }
+
+    private static bool HasFbxSkinDeformer(
+        long geometryId,
+        Dictionary<long, FbxNode> objects,
+        Dictionary<long, List<long>> childrenOf)
+    {
+        if (!childrenOf.TryGetValue(geometryId, out var kids)) return false;
+        foreach (long cid in kids)
+        {
+            if (objects.TryGetValue(cid, out var cn) && cn.Name == "Deformer" &&
+                string.Equals(cn.Text(2), "Skin", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private static Matrix4x4 ReadFbxMatrix(FbxNode node, string childName, in Matrix4x4 fallback)
+    {
+        double[] d = node.DoublesOf(childName);
+        if (d.Length < 16) return fallback;
+        return new Matrix4x4(
+            (float)d[0], (float)d[1], (float)d[2], (float)d[3],
+            (float)d[4], (float)d[5], (float)d[6], (float)d[7],
+            (float)d[8], (float)d[9], (float)d[10], (float)d[11],
+            (float)d[12], (float)d[13], (float)d[14], (float)d[15]);
+    }
+
+    private static void ExtractFbxSkin(
+        long geometryId,
+        in Matrix4x4 axisMatrix,
+        Dictionary<long, FbxNode> objects,
+        Dictionary<long, List<long>> childrenOf,
+        Dictionary<long, List<long>> parentsOf,
+        Dictionary<long, Matrix4x4> worldCache,
+        List<int>[] cpToVerts,
+        FbxSkinContext skinCtx)
+    {
+        if (!childrenOf.TryGetValue(geometryId, out var geoKids)) return;
+        foreach (long skinId in geoKids)
+        {
+            if (!objects.TryGetValue(skinId, out var skinNode) || skinNode.Name != "Deformer" ||
+                !string.Equals(skinNode.Text(2), "Skin", StringComparison.Ordinal))
+                continue;
+            if (!childrenOf.TryGetValue(skinId, out var skinKids)) continue;
+
+            foreach (long clusterId in skinKids)
+            {
+                if (!objects.TryGetValue(clusterId, out var clusterNode) || clusterNode.Name != "Deformer" ||
+                    !string.Equals(clusterNode.Text(2), "Cluster", StringComparison.Ordinal))
+                    continue;
+                if (!childrenOf.TryGetValue(clusterId, out var clusterKids)) continue;
+
+                long boneModelId = 0;
+                foreach (long cid in clusterKids)
+                {
+                    if (objects.TryGetValue(cid, out var cn) && cn.Name == "Model")
+                    {
+                        boneModelId = cid;
+                        break;
+                    }
+                }
+                if (boneModelId == 0) continue;
+
+                Matrix4x4 fallbackWorld = GetWorldMatrix(boneModelId, objects, parentsOf, worldCache);
+                Matrix4x4 bindWorld = ReadFbxMatrix(clusterNode, "TransformLink", in fallbackWorld) * axisMatrix;
+                int boneIdx = skinCtx.RegisterBone(boneModelId, in bindWorld);
+
+                int[] cpIndices = clusterNode.IntegersOf("Indexes");
+                double[] cpWeights = clusterNode.DoublesOf("Weights");
+                int cnt = Math.Min(cpIndices.Length, cpWeights.Length);
+                for (int k = 0; k < cnt; k++)
+                {
+                    int cp = cpIndices[k];
+                    float w = (float)cpWeights[k];
+                    if (w <= 1e-6f || (uint)cp >= (uint)cpToVerts.Length) continue;
+                    var verts = cpToVerts[cp];
+                    if (verts == null) continue;
+                    for (int m = 0; m < verts.Count; m++)
+                        skinCtx.AddVertexWeight(verts[m], boneIdx, w);
+                }
+            }
+        }
+    }
+
+    private static bool HasFbxBlendShapeDeformer(
+        long geometryId,
+        Dictionary<long, FbxNode> objects,
+        Dictionary<long, List<long>> childrenOf)
+    {
+        if (!childrenOf.TryGetValue(geometryId, out var kids)) return false;
+        foreach (long cid in kids)
+        {
+            if (objects.TryGetValue(cid, out var cn) && cn.Name == "Deformer" &&
+                string.Equals(cn.Text(2), "BlendShape", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private static void ExtractFbxBlendShapes(
+        long geometryId,
+        in Matrix4x4 world,
+        in Matrix4x4 normalMat,
+        Dictionary<long, FbxNode> objects,
+        Dictionary<long, List<long>> childrenOf,
+        List<int>[] cpToVerts,
+        Dictionary<string, ShapeKeys.ShapeKeyAccumulator> shapeAccs)
+    {
+        if (!childrenOf.TryGetValue(geometryId, out var geoKids)) return;
+        foreach (long bsId in geoKids)
+        {
+            if (!objects.TryGetValue(bsId, out var bsNode) || bsNode.Name != "Deformer" ||
+                !string.Equals(bsNode.Text(2), "BlendShape", StringComparison.Ordinal))
+                continue;
+
+            string bsPrefix = CleanFbxLabel(bsNode.Text(1));
+            if (!childrenOf.TryGetValue(bsId, out var bsKids)) continue;
+
+            foreach (long chId in bsKids)
+            {
+                if (!objects.TryGetValue(chId, out var chNode) || chNode.Name != "Deformer" ||
+                    !string.Equals(chNode.Text(2), "BlendShapeChannel", StringComparison.Ordinal))
+                    continue;
+
+                string chName = CleanFbxLabel(chNode.Text(1));
+                if (!string.IsNullOrEmpty(bsPrefix) && chName.StartsWith(bsPrefix + ".", StringComparison.Ordinal))
+                    chName = chName.Substring(bsPrefix.Length + 1);
+
+                if (!childrenOf.TryGetValue(chId, out var chKids)) continue;
+                foreach (long shapeId in chKids)
+                {
+                    if (!objects.TryGetValue(shapeId, out var shapeNode) || shapeNode.Name != "Geometry")
+                        continue;
+
+                    int[] cpIndices = shapeNode.IntegersOf("Indexes");
+                    double[] verts = shapeNode.DoublesOf("Vertices");
+                    double[] norms = shapeNode.DoublesOf("Normals");
+                    if (cpIndices.Length == 0 || verts.Length < cpIndices.Length * 3) continue;
+
+                    string keyName = string.IsNullOrWhiteSpace(chName) ? CleanFbxLabel(shapeNode.Text(1)) : chName;
+                    if (string.IsNullOrWhiteSpace(keyName)) continue;
+
+                    bool hasNorms = norms.Length >= cpIndices.Length * 3;
+                    if (!shapeAccs.TryGetValue(keyName, out var acc))
+                    {
+                        acc = new ShapeKeys.ShapeKeyAccumulator(keyName, ShapeKeys.ShapeKeyData.Classify(keyName));
+                        shapeAccs[keyName] = acc;
+                    }
+
+                    for (int k = 0; k < cpIndices.Length; k++)
+                    {
+                        int cp = cpIndices[k];
+                        if ((uint)cp >= (uint)cpToVerts.Length) continue;
+                        var mappedVerts = cpToVerts[cp];
+                        if (mappedVerts == null) continue;
+
+                        Vector3 rawDp = new((float)verts[k * 3 + 0], (float)verts[k * 3 + 1], (float)verts[k * 3 + 2]);
+                        Vector3 dP = Vector3.TransformNormal(rawDp, world);
+                        Vector3 dN = Vector3.Zero;
+                        if (hasNorms)
+                        {
+                            Vector3 rawDn = new((float)norms[k * 3 + 0], (float)norms[k * 3 + 1], (float)norms[k * 3 + 2]);
+                            dN = Vector3.TransformNormal(rawDn, normalMat);
+                        }
+
+                        if (dP.LengthSquared() <= 1e-10f && (!hasNorms || dN.LengthSquared() <= 1e-10f))
+                            continue;
+
+                        for (int m = 0; m < mappedVerts.Count; m++)
+                            acc.AddDelta(mappedVerts[m], dP, dN, hasNorms);
+                    }
+                }
+            }
         }
     }
 
@@ -638,7 +974,8 @@ internal static class FbxParser
         in LayerData normals,
         in LayerData uvs,
         Dictionary<(int pt, int nIdx, int uvIdx), uint> dedup,
-        List<ModelVertex> vertices)
+        List<ModelVertex> vertices,
+        List<int>[]? cpToVerts)
     {
         int nIdx = normals.IndexOf(tc.Corner, tc.Point);
         int uvIdx = uvs.IndexOf(tc.Corner, tc.Point);
@@ -672,6 +1009,11 @@ internal static class FbxParser
             TexCoord = uv,
             Color = Vector4.One,
         });
+        if (cpToVerts != null && (uint)tc.Point < (uint)cpToVerts.Length)
+        {
+            var lst = cpToVerts[tc.Point] ??= new List<int>(2);
+            lst.Add((int)newIdx);
+        }
         return newIdx;
     }
 
@@ -683,6 +1025,7 @@ internal static class FbxParser
         Dictionary<long, List<(long Child, string Property)>> propertiesOf,
         string baseDir,
         string modelFullPath,
+        string modelName,
         int indexOffset,
         int indexCount,
         List<ParsedModelPart> parts)
@@ -729,6 +1072,7 @@ internal static class FbxParser
         parts.Add(new ParsedModelPart
         {
             Name = matName,
+            GroupName = modelName,
             IndexOffset = indexOffset,
             IndexCount = indexCount,
             BaseColor = baseColor,

@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Numerics;
+using System.Windows.Input;
+using Iyahon_D3D11Renderer_Core.Viewport3D.Modeling;
 using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.Player.Video;
 using YukkuriMovieMaker.Plugin.Effects;
@@ -12,6 +15,27 @@ using YukkuriMovieMaker.UndoRedo;
 
 #nullable enable
 namespace Iyahon_D3D11Renderer_Core.Viewport3D;
+
+internal enum ObjectModalOpKind
+{
+    None,
+    Grab,
+    Rotate,
+    Scale,
+}
+
+internal readonly struct PrimaryTransformSnapshot
+{
+    public bool Valid { get; init; }
+    public string DisplayName { get; init; }
+    public int Layer { get; init; }
+    public bool IsModel { get; init; }
+    public bool IsLight { get; init; }
+    public Vector3 Position { get; init; }
+    public Vector3 RotationOrDir { get; init; }
+    public float UniformScaleOrRange { get; init; }
+    public Vector3 ModelLocalScale { get; init; }
+}
 
 internal sealed class LiveTransformOverride
 {
@@ -53,22 +77,37 @@ internal sealed class ViewportManipulator
     private float _dragStartAngle;
     private float _dragScaleStartDist;
 
+    private ObjectModalOpKind _activeModalOp;
+    private AxisConstraintMode _modalAxisConstraint;
+    private AxisConstraintSpace _modalConstraintSpace;
+    private Vector3 _modalPivotWorld;
+    private Matrix4x4 _modalWorldBasis = Matrix4x4.Identity;
+    private Matrix4x4 _modalLocalBasis = Matrix4x4.Identity;
+    private Vector2 _modalStartMousePx;
+    private Vector2 _modalLastMousePx;
+    private float _modalAccumAngleRad;
+    private string _modalNumericBuffer = string.Empty;
+    private Vector3 _modalLastTranslationDelta;
+    private float _modalLastAngleDeg;
+    private float _modalLastScaleRatio = 1f;
+    private bool _modalLastSnapActive;
+
     public GizmoMode Mode
     {
         get => _mode;
-        set { if (!IsDragging) _mode = value; }
+        set { if (!IsDragging && !IsModalActive) _mode = value; }
     }
 
     public GizmoSpace Space
     {
         get => _space;
-        set { if (!IsDragging) _space = value; }
+        set { if (!IsDragging && !IsModalActive) _space = value; }
     }
 
     public bool EditKeyFrameOnly
     {
         get => _editKeyFrameOnly;
-        set { if (!IsDragging) _editKeyFrameOnly = value; }
+        set { if (!IsDragging && !IsModalActive) _editKeyFrameOnly = value; }
     }
 
     public GizmoHandle HoveredHandle
@@ -81,6 +120,19 @@ internal sealed class ViewportManipulator
     public bool IsDragging => _targets.Count > 0 && _activeHandle != GizmoHandle.None;
     public float ActiveDragAngleRad { get; private set; }
     public bool UseBlenderAxis { get; set; }
+
+    public bool SnapEnabled { get; set; }
+    public float GridSnapStep { get; set; } = 100f;
+    public float AngleSnapDeg { get; set; } = 15f;
+    public float ScaleSnapStep { get; set; } = 0.1f;
+
+    public ObjectModalOpKind ActiveModalOp => _activeModalOp;
+    public bool IsModalActive => _activeModalOp != ObjectModalOpKind.None && _targets.Count > 0;
+    public AxisConstraintMode ModalAxisConstraint => _modalAxisConstraint;
+    public AxisConstraintSpace ModalConstraintSpace => _modalConstraintSpace;
+    public string ModalNumericBuffer => _modalNumericBuffer;
+    public Vector3 ModalPivotWorld => _modalPivotWorld;
+    public Matrix4x4 ModalConstraintBasis => _modalConstraintSpace == AxisConstraintSpace.Local ? _modalLocalBasis : _modalWorldBasis;
 
     private sealed class DragTargetState
     {
@@ -106,13 +158,65 @@ internal sealed class ViewportManipulator
         public Vector2 StartLightArea;
     }
 
+    public bool IsExternalSliderSyncActive { get; set; }
+
     public LiveTransformOverride? GetLiveOverride(IVideoItem item)
         => _liveOverrides.TryGetValue(item, out var ov) ? ov : null;
 
     public DrawDescription GetEffectiveDrawDescription(ViewportItemEntry entry)
     {
         if (!_liveOverrides.TryGetValue(entry.Item, out var ov))
-            return entry.DrawDescription;
+        {
+            if (!IsExternalSliderSyncActive || !entry.HasCapturedAnimBaseline)
+                return entry.DrawDescription;
+
+            try
+            {
+                long f = entry.ItemFrame;
+                long len = Math.Max(1L, entry.ItemLength);
+                int fps = Math.Max(1, entry.Fps);
+                var baseDd = entry.DrawDescription;
+                Vector3 liveDraw = baseDd.Draw;
+                Vector2 liveZoom = baseDd.Zoom;
+                Vector3 liveRot = baseDd.Rotation;
+
+                var livePos = new Vector3(
+                    (float)entry.Item.X.GetValue(f, len, fps),
+                    (float)entry.Item.Y.GetValue(f, len, fps),
+                    (float)entry.Item.Z.GetValue(f, len, fps));
+                Vector3 posDelta = livePos - entry.CapturedAnimPos;
+                liveDraw += entry.UsesBlenderAxis ? BlenderAxisMath.BlenderToWorld(posDelta) : posDelta;
+
+                float liveZoomVal = (float)entry.Item.Zoom.GetValue(f, len, fps);
+                if (MathF.Abs(entry.CapturedAnimZoom) > 1e-4f)
+                    liveZoom *= liveZoomVal / entry.CapturedAnimZoom;
+
+                float liveRotZ = (float)entry.Item.Rotation.GetValue(f, len, fps);
+                liveRot.Z += liveRotZ - entry.CapturedAnimRotZ;
+
+                var eff = Find3DRotateEffect(entry.Item);
+                if (eff != null)
+                {
+                    var liveEffRot = new Vector3(
+                        (float)eff.X.GetValue(f, len, fps),
+                        (float)eff.Y.GetValue(f, len, fps),
+                        (float)eff.Z.GetValue(f, len, fps));
+                    liveRot += entry.HasCapturedRotateEffect
+                        ? (liveEffRot - entry.CapturedRotateEffectDeg)
+                        : liveEffRot;
+                }
+                else if (entry.HasCapturedRotateEffect)
+                {
+                    liveRot -= entry.CapturedRotateEffectDeg;
+                }
+
+                return baseDd with { Draw = liveDraw, Zoom = liveZoom, Rotation = liveRot };
+            }
+            catch
+            {
+                return entry.DrawDescription;
+            }
+        }
 
         DragTargetState? active = null;
         if (!entry.HasCapturedAnimBaseline)
@@ -200,27 +304,61 @@ internal sealed class ViewportManipulator
         return spec.LocalScale;
     }
 
+    internal void ResolveEffectiveModelLocalTransform(
+        ViewportItemEntry entry,
+        out Vector3 localScale,
+        out Vector3 localRotDeg,
+        out bool normalize,
+        out bool ground,
+        out float unitScale)
+    {
+        var spec = entry.ModelSpec!;
+        localScale = spec.LocalScale;
+        localRotDeg = spec.LocalRotationDeg;
+        normalize = spec.NormalizeSize;
+        ground = spec.GroundToOrigin;
+        unitScale = spec.UnitScale;
+
+        if (_liveOverrides.TryGetValue(entry.Item, out var ov))
+        {
+            if (ov.ModelLocalRotDeg is { } lr) localRotDeg = lr;
+            localScale = ComputeEffectiveLocalScale(spec, ov);
+        }
+        else if (IsExternalSliderSyncActive && GetModelParam(entry.Item) is { } mParam)
+        {
+            try
+            {
+                long f = entry.ItemFrame;
+                long len = Math.Max(1L, entry.ItemLength);
+                int fps = Math.Max(1, entry.Fps);
+                normalize = mParam.NormalizeSize;
+                ground = mParam.GroundToOrigin;
+                unitScale = mParam is Model3D.D3DPrimitiveShapeParameter pp
+                    ? pp.EffectiveUnitScale
+                    : (float)mParam.UnitScale.GetValue(f, len, fps);
+                float master = (float)mParam.ModelScale.GetValue(f, len, fps) / 100f;
+                localScale = new Vector3(
+                    (float)mParam.ScaleX.GetValue(f, len, fps) / 100f * master,
+                    (float)mParam.ScaleY.GetValue(f, len, fps) / 100f * master,
+                    (float)mParam.ScaleZ.GetValue(f, len, fps) / 100f * master);
+                localRotDeg = new Vector3(
+                    (float)mParam.LocalRotX.GetValue(f, len, fps),
+                    (float)mParam.LocalRotY.GetValue(f, len, fps),
+                    (float)mParam.LocalRotZ.GetValue(f, len, fps));
+            }
+            catch { }
+        }
+    }
+
     public ObjModelData? CreateEffectiveModelData(ViewportItemEntry entry, Model3D.CachedGpuModel cached)
     {
         if (entry.ModelSpec == null) return null;
         var spec = entry.ModelSpec;
 
-        Vector3 localScale = spec.LocalScale;
-        Vector3 localRot = spec.LocalRotationDeg;
-        bool normalize = spec.NormalizeSize;
-        bool ground = spec.GroundToOrigin;
-        float unitScale = spec.UnitScale;
+        ResolveEffectiveModelLocalTransform(
+            entry, out Vector3 localScale, out Vector3 localRot, out bool normalize, out bool ground, out float unitScale);
 
         var mParam = GetModelParam(entry.Item);
-        if (_liveOverrides.TryGetValue(entry.Item, out var ov))
-        {
-            if (ov.ModelLocalRotDeg is { } lr) localRot = lr;
-            localScale = ComputeEffectiveLocalScale(spec, ov);
-        }
-        else if (mParam != null)
-        {
-            // Keep animation-evaluated snapshot values unless dragging.
-        }
 
         var renderData = cached.CreateRenderData(
             normalize,
@@ -334,9 +472,56 @@ internal sealed class ViewportManipulator
         float vh,
         bool includeLights = true)
     {
+        var hits = PickAllItems(mousePx, snapshot, camera, vw, vh, includeLights);
+        return hits.Count > 0 ? hits[0].Entry : null;
+    }
+
+    public ViewportItemEntry? PickItemWithCycle(
+        Vector2 mousePx,
+        ViewportSceneSnapshot snapshot,
+        ViewportCamera camera,
+        float vw,
+        float vh,
+        bool includeLights,
+        IReadOnlyList<IVideoItem> currentlySelected,
+        bool isSameSpotRepeat,
+        out int hitIndex,
+        out int totalHits)
+    {
+        var hits = PickAllItems(mousePx, snapshot, camera, vw, vh, includeLights);
+        totalHits = hits.Count;
+        if (hits.Count == 0)
+        {
+            hitIndex = 0;
+            return null;
+        }
+
+        if (isSameSpotRepeat && hits.Count > 1 && currentlySelected.Count > 0)
+        {
+            var cur = currentlySelected[0];
+            int curIdx = hits.FindIndex(h => ReferenceEquals(h.Entry.Item, cur));
+            if (curIdx >= 0)
+            {
+                int nextIdx = (curIdx + 1) % hits.Count;
+                hitIndex = nextIdx + 1;
+                return hits[nextIdx].Entry;
+            }
+        }
+
+        hitIndex = 1;
+        return hits[0].Entry;
+    }
+
+    public List<(ViewportItemEntry Entry, float Distance)> PickAllItems(
+        Vector2 mousePx,
+        ViewportSceneSnapshot snapshot,
+        ViewportCamera camera,
+        float vw,
+        float vh,
+        bool includeLights = true)
+    {
         var ray = camera.ScreenToRay(mousePx.X, mousePx.Y, vw, vh);
-        float bestDist = float.MaxValue;
-        ViewportItemEntry? best = null;
+        var hits = new List<(ViewportItemEntry Entry, float Distance)>();
 
         for (int i = 0; i < snapshot.Items.Count; i++)
         {
@@ -350,53 +535,39 @@ internal sealed class ViewportManipulator
                 if (sp.HasValue && Vector2.Distance(mousePx, sp.Value) <= 18f)
                 {
                     float d = Vector3.Distance(ray.Origin, desc.Draw);
-                    if (d < bestDist)
-                    {
-                        bestDist = d;
-                        best = entry;
-                    }
+                    hits.Add((entry, d));
                 }
                 continue;
             }
 
             if (entry.Kind == ViewportItemKind.BuiltInModel && entry.ModelSpec != null)
             {
+                var spec = entry.ModelSpec;
+                var localScale = spec.LocalScale;
+                var localRot = spec.LocalRotationDeg;
+                if (_liveOverrides.TryGetValue(entry.Item, out var ov))
+                {
+                    localScale = ComputeEffectiveLocalScale(spec, ov);
+                    localRot = ov.ModelLocalRotDeg ?? spec.LocalRotationDeg;
+                }
+
                 var dummyModel = new ObjModelData
                 {
                     VertexBuffer = null!,
                     IndexBuffer = null!,
                     Parts = Array.Empty<ObjPartRenderInfo>(),
-                    BoundsMin = entry.ModelSpec.BoundsMin,
-                    BoundsMax = entry.ModelSpec.BoundsMax,
-                    ModelCenter = entry.ModelSpec.ModelCenter,
-                    ModelScale = entry.ModelSpec.ModelScale,
-                    NormalizeSize = entry.ModelSpec.NormalizeSize,
-                    GroundToOrigin = entry.ModelSpec.GroundToOrigin,
-                    UnitScale = entry.ModelSpec.UnitScale,
-                    LocalScale = entry.ModelSpec.LocalScale,
-                    LocalRotationDeg = entry.ModelSpec.LocalRotationDeg,
+                    BoundsMin = spec.BoundsMin,
+                    BoundsMax = spec.BoundsMax,
+                    ModelCenter = spec.ModelCenter,
+                    ModelScale = spec.ModelScale,
+                    NormalizeSize = spec.NormalizeSize,
+                    GroundToOrigin = spec.GroundToOrigin,
+                    UnitScale = spec.UnitScale,
+                    LocalScale = localScale,
+                    LocalRotationDeg = localRot,
                 };
-                if (_liveOverrides.TryGetValue(entry.Item, out var ov))
-                {
-                    var spec = entry.ModelSpec;
-                    dummyModel = new ObjModelData
-                    {
-                        VertexBuffer = null!,
-                        IndexBuffer = null!,
-                        Parts = Array.Empty<ObjPartRenderInfo>(),
-                        BoundsMin = spec.BoundsMin,
-                        BoundsMax = spec.BoundsMax,
-                        ModelCenter = spec.ModelCenter,
-                        ModelScale = spec.ModelScale,
-                        NormalizeSize = spec.NormalizeSize,
-                        GroundToOrigin = spec.GroundToOrigin,
-                        UnitScale = spec.UnitScale,
-                        LocalScale = ComputeEffectiveLocalScale(spec, ov),
-                        LocalRotationDeg = ov.ModelLocalRotDeg ?? spec.LocalRotationDeg,
-                    };
-                }
 
-                var ri = new RenderItem { DrawDescription = desc, Srv = null, UseBlenderAxis = entry.UsesBlenderAxis };
+                var ri = new RenderItem { DrawDescription = desc, Srv = null, UseBlenderAxis = entry.UsesBlenderAxis, CenterPoint3D = entry.CenterPoint3D };
                 var world = DepthSortRenderer.BuildObjModelMatrix(ri, dummyModel);
                 Vector3 bMin = dummyModel.BoundsMin;
                 Vector3 bMax = dummyModel.BoundsMax;
@@ -405,10 +576,9 @@ internal sealed class ViewportManipulator
                     bMin = new Vector3(-1f, -1f, -1f);
                     bMax = new Vector3(1f, 1f, 1f);
                 }
-                if (ray.IntersectObb(world, bMin, bMax, out float dist) && dist < bestDist)
+                if (ray.IntersectObb(world, bMin, bMax, out float dist))
                 {
-                    bestDist = dist;
-                    best = entry;
+                    hits.Add((entry, dist));
                 }
             }
             else
@@ -424,21 +594,27 @@ internal sealed class ViewportManipulator
                     BoundsCenterX = entry.BoundsCenterX,
                     BoundsCenterY = entry.BoundsCenterY,
                     UseBlenderAxis = entry.UsesBlenderAxis,
+                    CenterPoint3D = entry.CenterPoint3D,
                 };
                 var world = DepthSortRenderer.BuildModelMatrix(ri);
                 float halfZ = entry.Kind == ViewportItemKind.D3DEffect ? 0.5f : 0.05f;
                 var lMin = new Vector3(-0.5f, -0.5f, -halfZ);
                 var lMax = new Vector3(0.5f, 0.5f, halfZ);
 
-                if (ray.IntersectObb(world, lMin, lMax, out float dist) && dist < bestDist)
+                if (ray.IntersectObb(world, lMin, lMax, out float dist))
                 {
-                    bestDist = dist;
-                    best = entry;
+                    hits.Add((entry, dist));
                 }
             }
         }
 
-        return best;
+        hits.Sort((a, b) =>
+        {
+            int cmp = a.Distance.CompareTo(b.Distance);
+            if (cmp != 0) return cmp;
+            return b.Entry.Layer.CompareTo(a.Entry.Layer);
+        });
+        return hits;
     }
 
     public bool TryBeginDrag(
@@ -534,8 +710,11 @@ internal sealed class ViewportManipulator
     {
         if (!IsDragging) return;
 
-        bool fine = (modifiers & System.Windows.Input.ModifierKeys.Shift) != 0;
-        bool snap = (modifiers & System.Windows.Input.ModifierKeys.Control) != 0;
+        bool fine = (modifiers & ModifierKeys.Shift) != 0;
+        bool snap = SnapEnabled ^ ((modifiers & ModifierKeys.Control) != 0);
+        float gStep = MathF.Max(1f, GridSnapStep);
+        float aStepDeg = MathF.Max(1f, AngleSnapDeg);
+        float sStep = MathF.Max(0.01f, ScaleSnapStep);
         var ray = camera.ScreenToRay(mousePx.X, mousePx.Y, vw, vh);
 
         switch (_activeHandle)
@@ -548,7 +727,7 @@ internal sealed class ViewportManipulator
                 if (!p.HasValue) return;
                 float deltaScalar = p.Value - _dragAxisStartParam;
                 if (fine) deltaScalar *= 0.2f;
-                if (snap) deltaScalar = MathF.Round(deltaScalar / 10f) * 10f;
+                if (snap) deltaScalar = MathF.Round(deltaScalar / gStep) * gStep;
                 ApplyTranslationDelta(_dragAxis * deltaScalar);
                 break;
             }
@@ -565,9 +744,9 @@ internal sealed class ViewportManipulator
                 if (snap)
                 {
                     delta = new Vector3(
-                        MathF.Round(delta.X / 10f) * 10f,
-                        MathF.Round(delta.Y / 10f) * 10f,
-                        MathF.Round(delta.Z / 10f) * 10f);
+                        MathF.Round(delta.X / gStep) * gStep,
+                        MathF.Round(delta.Y / gStep) * gStep,
+                        MathF.Round(delta.Z / gStep) * gStep);
                 }
                 ApplyTranslationDelta(delta);
                 break;
@@ -587,7 +766,7 @@ internal sealed class ViewportManipulator
                 if (fine) deltaRad *= 0.25f;
                 if (snap)
                 {
-                    float stepRad = 15f * (MathF.PI / 180f);
+                    float stepRad = aStepDeg * (MathF.PI / 180f);
                     deltaRad = MathF.Round(deltaRad / stepRad) * stepRad;
                 }
                 ActiveDragAngleRad = deltaRad;
@@ -618,7 +797,7 @@ internal sealed class ViewportManipulator
                 }
 
                 if (fine) ratio = 1f + (ratio - 1f) * 0.25f;
-                if (snap) ratio = MathF.Round(ratio * 10f) * 0.1f;
+                if (snap) ratio = MathF.Round(ratio / sStep) * sStep;
                 ratio = Math.Clamp(ratio, 0.01f, 50f);
                 ApplyScaleRatio(_activeHandle, ratio);
                 break;
@@ -695,7 +874,7 @@ internal sealed class ViewportManipulator
             var lParam = GetLightParam(item);
             var rotEff = Find3DRotateEffect(item);
 
-            if ((_activeHandle == GizmoHandle.RotateX || _activeHandle == GizmoHandle.RotateY)
+            if ((_activeHandle == GizmoHandle.RotateX || _activeHandle == GizmoHandle.RotateY || _activeModalOp == ObjectModalOpKind.Rotate)
                 && mParam == null && lParam == null && rotEff == null)
             {
                 rotEff = new RotateEffect { Is3D = true };
@@ -913,6 +1092,37 @@ internal sealed class ViewportManipulator
 
     private void ApplyScaleRatio(GizmoHandle handle, float ratio)
     {
+        if (handle == GizmoHandle.ScaleUniform)
+        {
+            ApplyUniformScale(ratio);
+            return;
+        }
+
+        ApplyScaleAlongWorldAxis(_dragAxis, excludePlane: false, ratio, areaHintHandle: handle);
+    }
+
+    private void ApplyScaleModal(AxisConstraintMode constraint, float ratio)
+    {
+        if (constraint == AxisConstraintMode.None)
+        {
+            ApplyUniformScale(ratio);
+            return;
+        }
+
+        bool exclude = constraint is AxisConstraintMode.ExcludeX or AxisConstraintMode.ExcludeY or AxisConstraintMode.ExcludeZ;
+        Vector3 axisWorld = ResolveModalConstraintAxisWorld();
+        GizmoHandle areaHint = constraint switch
+        {
+            AxisConstraintMode.X => GizmoHandle.ScaleX,
+            AxisConstraintMode.Y => GizmoHandle.ScaleY,
+            AxisConstraintMode.Z => GizmoHandle.ScaleZ,
+            _ => GizmoHandle.None,
+        };
+        ApplyScaleAlongWorldAxis(axisWorld, exclude, ratio, areaHint);
+    }
+
+    private void ApplyUniformScale(float ratio)
+    {
         for (int i = 0; i < _targets.Count; i++)
         {
             var t = _targets[i];
@@ -920,61 +1130,100 @@ internal sealed class ViewportManipulator
 
             if (t.ModelParam != null)
             {
-                if (handle == GizmoHandle.ScaleUniform)
-                {
-                    float targetMaster = MathF.Max(0.1f, t.StartModelMasterScale * ratio);
-                    SetAnimTarget(t.Item, t.ModelParam.ModelScale, t.SnapshotEntry, t.StartModelMasterScale, targetMaster);
-                    ov.ModelMasterScale = targetMaster;
-                    ov.ModelLocalScale = t.StartModelLocalScale;
-                }
-                else
-                {
-                    Vector3 s = t.StartModelLocalScale;
-                    if (handle == GizmoHandle.ScaleX)
-                    {
-                        float tx = MathF.Max(0.1f, s.X * ratio);
-                        SetAnimTarget(t.Item, t.ModelParam.ScaleX, t.SnapshotEntry, s.X, tx);
-                        s.X = tx;
-                    }
-                    else if (handle == GizmoHandle.ScaleY)
-                    {
-                        float ty = MathF.Max(0.1f, s.Y * ratio);
-                        SetAnimTarget(t.Item, t.ModelParam.ScaleY, t.SnapshotEntry, s.Y, ty);
-                        s.Y = ty;
-                    }
-                    else if (handle == GizmoHandle.ScaleZ)
-                    {
-                        float tz = MathF.Max(0.1f, s.Z * ratio);
-                        SetAnimTarget(t.Item, t.ModelParam.ScaleZ, t.SnapshotEntry, s.Z, tz);
-                        s.Z = tz;
-                    }
-                    ov.ModelMasterScale = t.StartModelMasterScale;
-                    ov.ModelLocalScale = s;
-                }
+                float targetMaster = MathF.Max(0.1f, t.StartModelMasterScale * ratio);
+                SetAnimTarget(t.Item, t.ModelParam.ModelScale, t.SnapshotEntry, t.StartModelMasterScale, targetMaster);
+                SetAnimTarget(t.Item, t.ModelParam.ScaleX, t.SnapshotEntry, t.StartModelLocalScale.X, t.StartModelLocalScale.X);
+                SetAnimTarget(t.Item, t.ModelParam.ScaleY, t.SnapshotEntry, t.StartModelLocalScale.Y, t.StartModelLocalScale.Y);
+                SetAnimTarget(t.Item, t.ModelParam.ScaleZ, t.SnapshotEntry, t.StartModelLocalScale.Z, t.StartModelLocalScale.Z);
+                ov.ModelMasterScale = targetMaster;
+                ov.ModelLocalScale = t.StartModelLocalScale;
+            }
+            else if (t.LightParam != null)
+            {
+                float targetRange = MathF.Max(1f, t.StartLightRange * ratio);
+                SetAnimTarget(t.Item, t.LightParam.Range, t.SnapshotEntry, t.StartLightRange, targetRange);
+                SetAnimTarget(t.Item, t.LightParam.AreaWidth, t.SnapshotEntry, t.StartLightArea.X, t.StartLightArea.X);
+                SetAnimTarget(t.Item, t.LightParam.AreaHeight, t.SnapshotEntry, t.StartLightArea.Y, t.StartLightArea.Y);
+                ov.LightRange = targetRange;
+                ov.LightAreaSize = t.StartLightArea;
+            }
+            else
+            {
+                float targetZoom = MathF.Max(0.1f, t.StartAnimZoom * ratio);
+                SetAnimTarget(t.Item, t.Item.Zoom, t.SnapshotEntry, t.StartAnimZoom, targetZoom);
+                ov.AnimZoom = targetZoom;
+            }
+        }
+        DepthSortVideoPlayerPatch.SetTimelineChanged();
+    }
+
+    private void ApplyScaleAlongWorldAxis(Vector3 scaleAxisWorld, bool excludePlane, float ratio, GizmoHandle areaHintHandle = GizmoHandle.None)
+    {
+        float axisLen = scaleAxisWorld.Length();
+        Vector3 dirWorld = axisLen > 1e-6f ? scaleAxisWorld / axisLen : Vector3.UnitX;
+
+        for (int i = 0; i < _targets.Count; i++)
+        {
+            var t = _targets[i];
+            var ov = _liveOverrides[t.Item];
+
+            if (t.ModelParam != null)
+            {
+                Matrix4x4 localOrient = GetTargetStartWorldOrientation(t);
+                Vector3 lX = NormalizeOrDefault(new Vector3(localOrient.M11, localOrient.M12, localOrient.M13), Vector3.UnitX);
+                Vector3 lY = NormalizeOrDefault(new Vector3(localOrient.M21, localOrient.M22, localOrient.M23), Vector3.UnitY);
+                Vector3 lZ = NormalizeOrDefault(new Vector3(localOrient.M31, localOrient.M32, localOrient.M33), Vector3.UnitZ);
+
+                float cX = Vector3.Dot(lX, dirWorld);
+                float cY = Vector3.Dot(lY, dirWorld);
+                float cZ = Vector3.Dot(lZ, dirWorld);
+
+                float wX = excludePlane ? Math.Clamp(1f - cX * cX, 0f, 1f) : Math.Clamp(cX * cX, 0f, 1f);
+                float wY = excludePlane ? Math.Clamp(1f - cY * cY, 0f, 1f) : Math.Clamp(cY * cY, 0f, 1f);
+                float wZ = excludePlane ? Math.Clamp(1f - cZ * cZ, 0f, 1f) : Math.Clamp(cZ * cZ, 0f, 1f);
+
+                float mX = MathF.Max(0.01f, 1f + (ratio - 1f) * wX);
+                float mY = MathF.Max(0.01f, 1f + (ratio - 1f) * wY);
+                float mZ = MathF.Max(0.01f, 1f + (ratio - 1f) * wZ);
+
+                Vector3 s = t.StartModelLocalScale;
+                float tx = MathF.Max(0.1f, s.X * mX);
+                float ty = MathF.Max(0.1f, s.Y * mY);
+                float tz = MathF.Max(0.1f, s.Z * mZ);
+
+                SetAnimTarget(t.Item, t.ModelParam.ModelScale, t.SnapshotEntry, t.StartModelMasterScale, t.StartModelMasterScale);
+                SetAnimTarget(t.Item, t.ModelParam.ScaleX, t.SnapshotEntry, s.X, tx);
+                SetAnimTarget(t.Item, t.ModelParam.ScaleY, t.SnapshotEntry, s.Y, ty);
+                SetAnimTarget(t.Item, t.ModelParam.ScaleZ, t.SnapshotEntry, s.Z, tz);
+
+                ov.ModelMasterScale = t.StartModelMasterScale;
+                ov.ModelLocalScale = new Vector3(tx, ty, tz);
             }
             else if (t.LightParam != null)
             {
                 GizmoHandle areaHeightHandle = t.SnapshotEntry.UsesBlenderAxis ? GizmoHandle.ScaleZ : GizmoHandle.ScaleY;
-                if (t.SnapshotEntry.Light?.Type == Lighting.LightType.Area && (handle == GizmoHandle.ScaleX || handle == areaHeightHandle))
+                if (!excludePlane && t.SnapshotEntry.Light?.Type == Lighting.LightType.Area && (areaHintHandle == GizmoHandle.ScaleX || areaHintHandle == areaHeightHandle))
                 {
                     Vector2 area = t.StartLightArea;
-                    if (handle == GizmoHandle.ScaleX)
-                    {
+                    if (areaHintHandle == GizmoHandle.ScaleX)
                         area.X = MathF.Max(1f, area.X * ratio);
-                        SetAnimTarget(t.Item, t.LightParam.AreaWidth, t.SnapshotEntry, t.StartLightArea.X, area.X);
-                    }
                     else
-                    {
                         area.Y = MathF.Max(1f, area.Y * ratio);
-                        SetAnimTarget(t.Item, t.LightParam.AreaHeight, t.SnapshotEntry, t.StartLightArea.Y, area.Y);
-                    }
+
+                    SetAnimTarget(t.Item, t.LightParam.Range, t.SnapshotEntry, t.StartLightRange, t.StartLightRange);
+                    SetAnimTarget(t.Item, t.LightParam.AreaWidth, t.SnapshotEntry, t.StartLightArea.X, area.X);
+                    SetAnimTarget(t.Item, t.LightParam.AreaHeight, t.SnapshotEntry, t.StartLightArea.Y, area.Y);
+                    ov.LightRange = t.StartLightRange;
                     ov.LightAreaSize = area;
                 }
                 else
                 {
                     float targetRange = MathF.Max(1f, t.StartLightRange * ratio);
                     SetAnimTarget(t.Item, t.LightParam.Range, t.SnapshotEntry, t.StartLightRange, targetRange);
+                    SetAnimTarget(t.Item, t.LightParam.AreaWidth, t.SnapshotEntry, t.StartLightArea.X, t.StartLightArea.X);
+                    SetAnimTarget(t.Item, t.LightParam.AreaHeight, t.SnapshotEntry, t.StartLightArea.Y, t.StartLightArea.Y);
                     ov.LightRange = targetRange;
+                    ov.LightAreaSize = t.StartLightArea;
                 }
             }
             else
@@ -985,6 +1234,805 @@ internal sealed class ViewportManipulator
             }
         }
         DepthSortVideoPlayerPatch.SetTimelineChanged();
+    }
+
+    private static Vector3 NormalizeOrDefault(Vector3 v, Vector3 fallback)
+    {
+        float l = v.Length();
+        return l > 1e-6f ? v / l : fallback;
+    }
+
+    private static Matrix4x4 GetTargetStartWorldOrientation(DragTargetState t)
+    {
+        bool useBlender = t.SnapshotEntry.UsesBlenderAxis;
+        if (t.ModelParam != null)
+        {
+            var yFlip = Matrix4x4.CreateScale(1f, -1f, 1f);
+            if (useBlender)
+            {
+                var combined = BlenderAxisMath.BlenderLocalToModelLocal * t.StartModelLocalRotMatrix * yFlip * t.StartItemRotMatrix;
+                return BlenderAxisMath.OrthonormalizePreserveHandedness(combined);
+            }
+            else
+            {
+                var combined = t.StartModelLocalRotMatrix * yFlip * t.StartItemRotMatrix;
+                return RotationEulerMath.Orthonormalize(yFlip * combined);
+            }
+        }
+
+        if (useBlender)
+            return BlenderAxisMath.OrthonormalizePreserveHandedness(BlenderAxisMath.BlenderWorldBasis * t.StartItemRotMatrix);
+
+        return RotationEulerMath.Orthonormalize(t.StartItemRotMatrix);
+    }
+
+    public bool TryBeginModal(
+        ObjectModalOpKind op,
+        Vector2 mousePx,
+        IReadOnlyList<IVideoItem> selectedItems,
+        ViewportSceneSnapshot? snapshot,
+        ViewportCamera camera,
+        float vw,
+        float vh)
+    {
+        if (op == ObjectModalOpKind.None || snapshot == null || selectedItems.Count == 0)
+            return false;
+
+        if (IsDragging)
+            CancelDrag();
+        if (IsModalActive)
+            CancelModal();
+
+        if (!TryComputeGizmo(selectedItems, snapshot, camera, out var gizmo))
+            return false;
+
+        _modalPivotWorld = gizmo.Origin;
+        _modalWorldBasis = UseBlenderAxis ? BlenderAxisMath.BlenderWorldBasis : Matrix4x4.Identity;
+        _modalLocalBasis = _modalWorldBasis;
+        if (selectedItems.Count == 1)
+        {
+            var entry = snapshot.Items.FirstOrDefault(x => x.Item == selectedItems[0]);
+            if (entry != null)
+                _modalLocalBasis = GetItemWorldOrientation(entry);
+        }
+
+        _activeModalOp = op;
+        _modalAxisConstraint = AxisConstraintMode.None;
+        _modalConstraintSpace = AxisConstraintSpace.World;
+        _modalStartMousePx = mousePx;
+        _modalLastMousePx = mousePx;
+        _modalAccumAngleRad = 0f;
+        _modalNumericBuffer = string.Empty;
+        _modalLastTranslationDelta = Vector3.Zero;
+        _modalLastAngleDeg = 0f;
+        _modalLastScaleRatio = 1f;
+        _modalLastSnapActive = false;
+
+        PrepareDragTargets(selectedItems, snapshot);
+        if (_targets.Count == 0)
+        {
+            _activeModalOp = ObjectModalOpKind.None;
+            return false;
+        }
+
+        _mode = op switch
+        {
+            ObjectModalOpKind.Grab => GizmoMode.Translate,
+            ObjectModalOpKind.Rotate => GizmoMode.Rotate,
+            ObjectModalOpKind.Scale => GizmoMode.Scale,
+            _ => _mode,
+        };
+        return true;
+    }
+
+    public void ToggleModalAxisConstraint(AxisConstraintMode singleAxis, bool excludePlane)
+    {
+        if (!IsModalActive) return;
+
+        AxisConstraintMode target = excludePlane
+            ? singleAxis switch
+            {
+                AxisConstraintMode.X => AxisConstraintMode.ExcludeX,
+                AxisConstraintMode.Y => AxisConstraintMode.ExcludeY,
+                AxisConstraintMode.Z => AxisConstraintMode.ExcludeZ,
+                _ => AxisConstraintMode.None
+            }
+            : singleAxis;
+
+        AxisConstraintSpace primarySpace = _space == GizmoSpace.Local ? AxisConstraintSpace.Local : AxisConstraintSpace.World;
+        AxisConstraintSpace secondarySpace = primarySpace == AxisConstraintSpace.Local ? AxisConstraintSpace.World : AxisConstraintSpace.Local;
+
+        if (_modalAxisConstraint != target)
+        {
+            _modalAxisConstraint = target;
+            _modalConstraintSpace = primarySpace;
+        }
+        else if (_modalConstraintSpace == primarySpace)
+        {
+            _modalConstraintSpace = secondarySpace;
+        }
+        else
+        {
+            _modalAxisConstraint = AxisConstraintMode.None;
+            _modalConstraintSpace = primarySpace;
+        }
+    }
+
+    public bool TryHandleModalNumericKey(Key key)
+    {
+        if (!IsModalActive) return false;
+
+        if (key == Key.Back)
+        {
+            if (_modalNumericBuffer.Length > 0)
+            {
+                _modalNumericBuffer = _modalNumericBuffer[..^1];
+                return true;
+            }
+            return false;
+        }
+
+        if (key == Key.OemMinus || key == Key.Subtract)
+        {
+            _modalNumericBuffer = _modalNumericBuffer.StartsWith("-", StringComparison.Ordinal)
+                ? _modalNumericBuffer[1..]
+                : "-" + _modalNumericBuffer;
+            return true;
+        }
+
+        if (key == Key.OemPeriod || key == Key.Decimal)
+        {
+            if (!_modalNumericBuffer.Contains('.'))
+            {
+                _modalNumericBuffer += (_modalNumericBuffer.Length == 0 || _modalNumericBuffer == "-")
+                    ? "0."
+                    : ".";
+            }
+            return true;
+        }
+
+        char digit = key switch
+        {
+            Key.D0 or Key.NumPad0 => '0',
+            Key.D1 or Key.NumPad1 => '1',
+            Key.D2 or Key.NumPad2 => '2',
+            Key.D3 or Key.NumPad3 => '3',
+            Key.D4 or Key.NumPad4 => '4',
+            Key.D5 or Key.NumPad5 => '5',
+            Key.D6 or Key.NumPad6 => '6',
+            Key.D7 or Key.NumPad7 => '7',
+            Key.D8 or Key.NumPad8 => '8',
+            Key.D9 or Key.NumPad9 => '9',
+            _ => '\0'
+        };
+
+        if (digit != '\0' && _modalNumericBuffer.Length < 12)
+        {
+            _modalNumericBuffer += digit;
+            return true;
+        }
+
+        return false;
+    }
+
+    public void UpdateModal(
+        Vector2 mousePx,
+        ViewportCamera camera,
+        float vw,
+        float vh,
+        ModifierKeys modifiers)
+    {
+        if (!IsModalActive) return;
+
+        if (_activeModalOp == ObjectModalOpKind.Rotate)
+        {
+            var pivotPx = camera.WorldToScreen(_modalPivotWorld, vw, vh) ?? _modalStartMousePx;
+            Vector2 prevDir = _modalLastMousePx - pivotPx;
+            Vector2 curDir = mousePx - pivotPx;
+            if (prevDir.LengthSquared() > 1f && curDir.LengthSquared() > 1f)
+            {
+                float dAng = MathF.Atan2(curDir.Y, curDir.X) - MathF.Atan2(prevDir.Y, prevDir.X);
+                if (dAng > MathF.PI) dAng -= MathF.Tau;
+                else if (dAng < -MathF.PI) dAng += MathF.Tau;
+                float fineRot = (modifiers & ModifierKeys.Shift) != 0 && _modalAxisConstraint == AxisConstraintMode.None
+                    ? 0.25f
+                    : 1f;
+                _modalAccumAngleRad += dAng * fineRot;
+            }
+        }
+
+        _modalLastMousePx = mousePx;
+        ApplyModalWithCurrentInputs(camera, vw, vh, modifiers);
+    }
+
+    public void ReapplyModal(
+        ViewportCamera camera,
+        float vw,
+        float vh,
+        ModifierKeys modifiers)
+    {
+        if (!IsModalActive) return;
+        ApplyModalWithCurrentInputs(camera, vw, vh, modifiers);
+    }
+
+    private Vector3 ResolveModalConstraintAxisWorld()
+    {
+        var basis = ModalConstraintBasis;
+        Vector3 localUnit = _modalAxisConstraint switch
+        {
+            AxisConstraintMode.X or AxisConstraintMode.ExcludeX => Vector3.UnitX,
+            AxisConstraintMode.Y or AxisConstraintMode.ExcludeY => Vector3.UnitY,
+            AxisConstraintMode.Z or AxisConstraintMode.ExcludeZ => Vector3.UnitZ,
+            _ => Vector3.UnitY
+        };
+        Vector3 v = Vector3.TransformNormal(localUnit, basis);
+        float len = v.Length();
+        return len > 1e-6f ? v / len : localUnit;
+    }
+
+    private Vector3 ResolveModalNumericFreeDir(Vector3 camRight)
+    {
+        var basis = ModalConstraintBasis;
+        if (_modalAxisConstraint is AxisConstraintMode.X or AxisConstraintMode.Y or AxisConstraintMode.Z)
+            return ResolveModalConstraintAxisWorld();
+
+        if (_modalAxisConstraint is AxisConstraintMode.ExcludeX or AxisConstraintMode.ExcludeY or AxisConstraintMode.ExcludeZ)
+        {
+            Vector3 planeUnit = _modalAxisConstraint == AxisConstraintMode.ExcludeX ? Vector3.UnitY : Vector3.UnitX;
+            Vector3 v = Vector3.TransformNormal(planeUnit, basis);
+            float len = v.Length();
+            if (len > 1e-6f) return v / len;
+        }
+        return camRight;
+    }
+
+    private void ApplyModalWithCurrentInputs(ViewportCamera camera, float vw, float vh, ModifierKeys mods)
+    {
+        bool hasNum = float.TryParse(_modalNumericBuffer, NumberStyles.Float, CultureInfo.InvariantCulture, out float numVal);
+        bool snap = SnapEnabled ^ ((mods & ModifierKeys.Control) != 0);
+        bool fine = (mods & ModifierKeys.Shift) != 0 && _modalAxisConstraint == AxisConstraintMode.None;
+        _modalLastSnapActive = snap;
+
+        float gStep = MathF.Max(1f, GridSnapStep);
+        float aStepDeg = MathF.Max(1f, AngleSnapDeg);
+        float sStep = MathF.Max(0.01f, ScaleSnapStep);
+
+        camera.GetCameraAxes(out var camRight, out _, out var camFwd);
+        Vector3 axisWorld = ResolveModalConstraintAxisWorld();
+
+        switch (_activeModalOp)
+        {
+            case ObjectModalOpKind.Grab:
+            {
+                Vector3 worldDelta = Vector3.Zero;
+                if (hasNum)
+                {
+                    Vector3 dir = ResolveModalNumericFreeDir(camRight);
+                    worldDelta = dir * numVal;
+                }
+                else
+                {
+                    var r0 = camera.ScreenToRay(_modalStartMousePx.X, _modalStartMousePx.Y, vw, vh);
+                    var r1 = camera.ScreenToRay(_modalLastMousePx.X, _modalLastMousePx.Y, vw, vh);
+
+                    if (_modalAxisConstraint is AxisConstraintMode.X or AxisConstraintMode.Y or AxisConstraintMode.Z)
+                    {
+                        var t0 = r0.ClosestParameterOnAxis(_modalPivotWorld, axisWorld);
+                        var t1 = r1.ClosestParameterOnAxis(_modalPivotWorld, axisWorld);
+                        if (t0.HasValue && t1.HasValue)
+                        {
+                            float deltaS = t1.Value - t0.Value;
+                            if (fine) deltaS *= 0.2f;
+                            if (snap) deltaS = MathF.Round(deltaS / gStep) * gStep;
+                            worldDelta = axisWorld * deltaS;
+                        }
+                    }
+                    else
+                    {
+                        Vector3 planeNorm = _modalAxisConstraint is AxisConstraintMode.ExcludeX or AxisConstraintMode.ExcludeY or AxisConstraintMode.ExcludeZ
+                            ? axisWorld
+                            : -camFwd;
+                        var h0 = r0.IntersectPlaneUnbounded(_modalPivotWorld, planeNorm);
+                        var h1 = r1.IntersectPlaneUnbounded(_modalPivotWorld, planeNorm);
+                        if (h0.HasValue && h1.HasValue)
+                        {
+                            worldDelta = h1.Value - h0.Value;
+                            if (fine) worldDelta *= 0.2f;
+                            if (snap)
+                            {
+                                var basis = ModalConstraintBasis;
+                                Vector3 bx = Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitX, basis));
+                                Vector3 by = Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitY, basis));
+                                Vector3 bz = Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitZ, basis));
+                                float sx = MathF.Round(Vector3.Dot(worldDelta, bx) / gStep) * gStep;
+                                float sy = MathF.Round(Vector3.Dot(worldDelta, by) / gStep) * gStep;
+                                float sz = MathF.Round(Vector3.Dot(worldDelta, bz) / gStep) * gStep;
+                                worldDelta = bx * sx + by * sy + bz * sz;
+                            }
+                        }
+                    }
+                }
+
+                _modalLastTranslationDelta = UseBlenderAxis ? BlenderAxisMath.WorldToBlender(worldDelta) : worldDelta;
+                ApplyTranslationDelta(worldDelta);
+                break;
+            }
+
+            case ObjectModalOpKind.Rotate:
+            {
+                Vector3 rotAxis = _modalAxisConstraint == AxisConstraintMode.None ? camFwd : axisWorld;
+                float angleRad;
+                if (hasNum)
+                {
+                    float signedDeg = (UseBlenderAxis && _modalAxisConstraint != AxisConstraintMode.None) ? -numVal : numVal;
+                    angleRad = signedDeg * (MathF.PI / 180f);
+                    _modalLastAngleDeg = numVal;
+                }
+                else
+                {
+                    angleRad = _modalAccumAngleRad;
+                    if (snap)
+                    {
+                        float stepRad = aStepDeg * (MathF.PI / 180f);
+                        angleRad = MathF.Round(angleRad / stepRad) * stepRad;
+                    }
+                    _modalLastAngleDeg = angleRad * (180f / MathF.PI);
+                    if (UseBlenderAxis && _modalAxisConstraint != AxisConstraintMode.None)
+                        _modalLastAngleDeg = -_modalLastAngleDeg;
+                }
+
+                ApplyRotationDelta(rotAxis, angleRad);
+                break;
+            }
+
+            case ObjectModalOpKind.Scale:
+            {
+                float ratio;
+                if (hasNum)
+                {
+                    ratio = numVal;
+                }
+                else
+                {
+                    var pivotPx = camera.WorldToScreen(_modalPivotWorld, vw, vh) ?? _modalStartMousePx;
+                    Vector2 d0 = _modalStartMousePx - pivotPx;
+                    Vector2 d1 = _modalLastMousePx - pivotPx;
+                    float len0 = d0.Length();
+                    ratio = len0 > 6f
+                        ? Vector2.Dot(d1, d0) / (len0 * len0)
+                        : 1f + (_modalLastMousePx.X - _modalStartMousePx.X) * 0.01f;
+                    if (fine) ratio = 1f + (ratio - 1f) * 0.25f;
+                    if (snap) ratio = MathF.Round(ratio / sStep) * sStep;
+                }
+
+                ratio = Math.Clamp(ratio, 0.01f, 50f);
+                _modalLastScaleRatio = ratio;
+                ApplyScaleModal(_modalAxisConstraint, ratio);
+                break;
+            }
+        }
+    }
+
+    public void ConfirmModal(UndoRedoManager? undoRedoManager)
+    {
+        if (!IsModalActive) return;
+        _targets.Clear();
+        _savedAnims.Clear();
+        _addedEffects.Clear();
+        _liveOverrides.Clear();
+        ResetModalFields();
+
+        undoRedoManager?.Record();
+        DepthSortVideoPlayerPatch.SetTimelineChanged();
+    }
+
+    public void CancelModal()
+    {
+        if (!IsModalActive && _activeModalOp == ObjectModalOpKind.None) return;
+
+        for (int i = 0; i < _savedAnims.Count; i++)
+        {
+            var (anim, vals) = _savedAnims[i];
+            int cnt = Math.Min(anim.Values.Count, vals.Length);
+            for (int k = 0; k < cnt; k++)
+                anim.Values[k].Value = vals[k];
+        }
+
+        for (int i = 0; i < _addedEffects.Count; i++)
+        {
+            var (item, eff) = _addedEffects[i];
+            if (item.VideoEffects != null && item.VideoEffects.Contains(eff))
+                item.VideoEffects = item.VideoEffects.Remove(eff);
+        }
+
+        _targets.Clear();
+        _savedAnims.Clear();
+        _addedEffects.Clear();
+        _liveOverrides.Clear();
+        ResetModalFields();
+        DepthSortVideoPlayerPatch.SetTimelineChanged();
+    }
+
+    private void ResetModalFields()
+    {
+        _activeModalOp = ObjectModalOpKind.None;
+        _modalAxisConstraint = AxisConstraintMode.None;
+        _modalConstraintSpace = AxisConstraintSpace.World;
+        _modalNumericBuffer = string.Empty;
+        _modalAccumAngleRad = 0f;
+        _modalLastTranslationDelta = Vector3.Zero;
+        _modalLastAngleDeg = 0f;
+        _modalLastScaleRatio = 1f;
+        _modalLastSnapActive = false;
+    }
+
+    public string BuildModalStatusText()
+    {
+        string opLabel = _activeModalOp switch
+        {
+            ObjectModalOpKind.Grab => "移動 (G)",
+            ObjectModalOpKind.Rotate => "回転 (R)",
+            ObjectModalOpKind.Scale => "拡大縮小 (S)",
+            _ => string.Empty
+        };
+
+        string spaceTag = _modalConstraintSpace == AxisConstraintSpace.Local ? "ローカル" : "ワールド";
+        string axisTag = _modalAxisConstraint switch
+        {
+            AxisConstraintMode.X => $"X軸/{spaceTag}",
+            AxisConstraintMode.Y => $"Y軸/{spaceTag}",
+            AxisConstraintMode.Z => $"Z軸/{spaceTag}",
+            AxisConstraintMode.ExcludeX => $"YZ平面/{spaceTag}",
+            AxisConstraintMode.ExcludeY => $"XZ平面/{spaceTag}",
+            AxisConstraintMode.ExcludeZ => $"XY平面/{spaceTag}",
+            _ => "自由"
+        };
+
+        string valStr = _activeModalOp switch
+        {
+            ObjectModalOpKind.Grab => $"Δ=({_modalLastTranslationDelta.X:+0.0;-0.0;0.0}, {_modalLastTranslationDelta.Y:+0.0;-0.0;0.0}, {_modalLastTranslationDelta.Z:+0.0;-0.0;0.0})",
+            ObjectModalOpKind.Rotate => $"角度={_modalLastAngleDeg:+0.0;-0.0;0.0}°",
+            ObjectModalOpKind.Scale => $"倍率={_modalLastScaleRatio:F2}x ({_modalLastScaleRatio * 100f:F0}%)",
+            _ => string.Empty
+        };
+
+        string numTag = string.IsNullOrEmpty(_modalNumericBuffer) ? string.Empty : $" | 数値入力: [{_modalNumericBuffer}_]";
+        string snapTag = _modalLastSnapActive ? " | [スナップ]" : string.Empty;
+        return $"[{opLabel} | {axisTag}] {valStr}{numTag}{snapTag} | X/Y/Z:軸固定 Shift+X/Y/Z:平面 | 0-9/-/./BS:数値 | Enter/左クリック:確定 | Esc/右クリック:取消";
+    }
+
+    public PrimaryTransformSnapshot ReadPrimaryTransform(
+        IVideoItem? item,
+        ViewportSceneSnapshot? snapshot,
+        long fallbackFrame,
+        int fallbackFps)
+    {
+        if (item == null) return default;
+
+        var entry = snapshot?.Items.FirstOrDefault(x => x.Item == item);
+        long f = entry?.ItemFrame ?? Math.Max(0, fallbackFrame - item.Frame);
+        long len = entry?.ItemLength ?? Math.Max(1, item.Length);
+        int fps = entry?.Fps ?? Math.Max(1, fallbackFps);
+        bool useBlender = entry?.UsesBlenderAxis ?? UseBlenderAxis;
+
+        var mParam = GetModelParam(item);
+        var lParam = GetLightParam(item);
+        var rotEff = Find3DRotateEffect(item);
+
+        Vector3 pos = new(
+            (float)item.X.GetValue(f, len, fps),
+            (float)item.Y.GetValue(f, len, fps),
+            (float)item.Z.GetValue(f, len, fps));
+
+        if (_liveOverrides.TryGetValue(item, out var ov) && ov.AnimPos is { } ovPos)
+            pos = ovPos;
+
+        Vector3 rotOrDir;
+        float uniformVal;
+        Vector3 localScale = new(100f, 100f, 100f);
+
+        if (mParam != null)
+        {
+            rotOrDir = new Vector3(
+                (float)mParam.LocalRotX.GetValue(f, len, fps),
+                (float)mParam.LocalRotY.GetValue(f, len, fps),
+                (float)mParam.LocalRotZ.GetValue(f, len, fps));
+            uniformVal = (float)mParam.ModelScale.GetValue(f, len, fps);
+            localScale = new Vector3(
+                (float)mParam.ScaleX.GetValue(f, len, fps),
+                (float)mParam.ScaleY.GetValue(f, len, fps),
+                (float)mParam.ScaleZ.GetValue(f, len, fps));
+
+            if (ov != null)
+            {
+                if (ov.ModelLocalRotDeg is { } lr) rotOrDir = lr;
+                if (ov.ModelMasterScale is { } ms) uniformVal = ms;
+                if (ov.ModelLocalScale is { } ls) localScale = ls;
+            }
+        }
+        else if (lParam != null)
+        {
+            rotOrDir = new Vector3(
+                (float)lParam.DirectionX.GetValue(f, len, fps),
+                (float)lParam.DirectionY.GetValue(f, len, fps),
+                (float)lParam.DirectionZ.GetValue(f, len, fps));
+            uniformVal = (float)lParam.Range.GetValue(f, len, fps);
+            if (ov != null)
+            {
+                if (ov.LightDirection is { } ld)
+                    rotOrDir = useBlender ? BlenderAxisMath.WorldToBlender(ld) : ld;
+                if (ov.LightRange is { } lr) uniformVal = lr;
+            }
+        }
+        else
+        {
+            float baseRz = (float)item.Rotation.GetValue(f, len, fps);
+            if (rotEff != null)
+            {
+                rotOrDir = new Vector3(
+                    (float)rotEff.X.GetValue(f, len, fps),
+                    (float)rotEff.Y.GetValue(f, len, fps),
+                    baseRz + (float)rotEff.Z.GetValue(f, len, fps));
+            }
+            else
+            {
+                rotOrDir = new Vector3(0f, 0f, baseRz);
+            }
+            uniformVal = (float)item.Zoom.GetValue(f, len, fps);
+
+            if (ov != null)
+            {
+                if (ov.AnimRotZ is { } arz) rotOrDir.Z = arz + (rotEff != null ? (float)rotEff.Z.GetValue(f, len, fps) : 0f);
+                if (ov.RotateEffectDeg is { } rdeg) rotOrDir = new Vector3(rdeg.X, rdeg.Y, baseRz + rdeg.Z);
+                if (ov.AnimZoom is { } az) uniformVal = az;
+            }
+        }
+
+        return new PrimaryTransformSnapshot
+        {
+            Valid = true,
+            DisplayName = entry?.DisplayName ?? item.GetType().Name,
+            Layer = entry?.Layer ?? item.Layer,
+            IsModel = mParam != null,
+            IsLight = lParam != null,
+            Position = pos,
+            RotationOrDir = rotOrDir,
+            UniformScaleOrRange = uniformVal,
+            ModelLocalScale = localScale,
+        };
+    }
+
+    public void SetDirectPosition(IVideoItem item, ViewportSceneSnapshot? snapshot, long fallbackFrame, int fallbackFps, int axisIndex, double value)
+    {
+        if (item.IsLocked) return;
+        ResolveTiming(item, snapshot, fallbackFrame, fallbackFps, out long f, out long len, out int fps);
+        Animation anim = axisIndex switch
+        {
+            0 => item.X,
+            1 => item.Y,
+            _ => item.Z
+        };
+        SetDirectAnimValue(item, anim, f, len, fps, value);
+    }
+
+    public void SetDirectRotationOrDir(IVideoItem item, ViewportSceneSnapshot? snapshot, long fallbackFrame, int fallbackFps, int axisIndex, double value)
+    {
+        if (item.IsLocked) return;
+        ResolveTiming(item, snapshot, fallbackFrame, fallbackFps, out long f, out long len, out int fps);
+
+        var mParam = GetModelParam(item);
+        if (mParam != null)
+        {
+            Animation anim = axisIndex switch
+            {
+                0 => mParam.LocalRotX,
+                1 => mParam.LocalRotY,
+                _ => mParam.LocalRotZ
+            };
+            SetDirectAnimValue(item, anim, f, len, fps, value);
+            return;
+        }
+
+        var lParam = GetLightParam(item);
+        if (lParam != null)
+        {
+            Animation anim = axisIndex switch
+            {
+                0 => lParam.DirectionX,
+                1 => lParam.DirectionY,
+                _ => lParam.DirectionZ
+            };
+            SetDirectAnimValue(item, anim, f, len, fps, value);
+            return;
+        }
+
+        var rotEff = Find3DRotateEffect(item);
+        if (axisIndex is 0 or 1 && rotEff == null)
+        {
+            rotEff = new RotateEffect { Is3D = true };
+            item.VideoEffects = item.VideoEffects.Add(rotEff);
+        }
+
+        if (rotEff != null)
+        {
+            if (axisIndex == 0) SetDirectAnimValue(item, rotEff.X, f, len, fps, value);
+            else if (axisIndex == 1) SetDirectAnimValue(item, rotEff.Y, f, len, fps, value);
+            else
+            {
+                double baseRz = item.Rotation.GetValue(f, len, fps);
+                SetDirectAnimValue(item, rotEff.Z, f, len, fps, value - baseRz);
+            }
+        }
+        else
+        {
+            SetDirectAnimValue(item, item.Rotation, f, len, fps, value);
+        }
+    }
+
+    public void SetDirectUniformScale(IVideoItem item, ViewportSceneSnapshot? snapshot, long fallbackFrame, int fallbackFps, double value)
+    {
+        if (item.IsLocked) return;
+        ResolveTiming(item, snapshot, fallbackFrame, fallbackFps, out long f, out long len, out int fps);
+        double clamped = Math.Max(0.1, value);
+
+        if (GetModelParam(item) is { } mParam)
+            SetDirectAnimValue(item, mParam.ModelScale, f, len, fps, clamped);
+        else if (GetLightParam(item) is { } lParam)
+            SetDirectAnimValue(item, lParam.Range, f, len, fps, clamped);
+        else
+            SetDirectAnimValue(item, item.Zoom, f, len, fps, clamped);
+    }
+
+    public void SetDirectModelLocalScale(IVideoItem item, ViewportSceneSnapshot? snapshot, long fallbackFrame, int fallbackFps, int axisIndex, double value)
+    {
+        if (item.IsLocked) return;
+        var mParam = GetModelParam(item);
+        if (mParam == null) return;
+        ResolveTiming(item, snapshot, fallbackFrame, fallbackFps, out long f, out long len, out int fps);
+        double clamped = Math.Max(0.1, value);
+        Animation anim = axisIndex switch
+        {
+            0 => mParam.ScaleX,
+            1 => mParam.ScaleY,
+            _ => mParam.ScaleZ
+        };
+        SetDirectAnimValue(item, anim, f, len, fps, clamped);
+    }
+
+    public void ResetSelectedPosition(IReadOnlyList<IVideoItem> items, ViewportSceneSnapshot? snapshot, long fallbackFrame, int fallbackFps, UndoRedoManager? undoRedo)
+    {
+        bool any = false;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item.IsLocked) continue;
+            ResolveTiming(item, snapshot, fallbackFrame, fallbackFps, out long f, out long len, out int fps);
+            SetDirectAnimValueNoNotify(item, item.X, f, len, fps, 0.0);
+            SetDirectAnimValueNoNotify(item, item.Y, f, len, fps, 0.0);
+            SetDirectAnimValueNoNotify(item, item.Z, f, len, fps, 0.0);
+            any = true;
+        }
+        if (any)
+        {
+            undoRedo?.Record();
+            DepthSortVideoPlayerPatch.SetTimelineChanged();
+        }
+    }
+
+    public void ResetSelectedRotation(IReadOnlyList<IVideoItem> items, ViewportSceneSnapshot? snapshot, long fallbackFrame, int fallbackFps, UndoRedoManager? undoRedo)
+    {
+        bool any = false;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item.IsLocked) continue;
+            ResolveTiming(item, snapshot, fallbackFrame, fallbackFps, out long f, out long len, out int fps);
+            if (GetModelParam(item) is { } mParam)
+            {
+                SetDirectAnimValueNoNotify(item, mParam.LocalRotX, f, len, fps, 0.0);
+                SetDirectAnimValueNoNotify(item, mParam.LocalRotY, f, len, fps, 0.0);
+                SetDirectAnimValueNoNotify(item, mParam.LocalRotZ, f, len, fps, 0.0);
+            }
+            else if (GetLightParam(item) is { } lParam)
+            {
+                bool useBlender = snapshot?.Items.FirstOrDefault(x => x.Item == item)?.UsesBlenderAxis ?? UseBlenderAxis;
+                SetDirectAnimValueNoNotify(item, lParam.DirectionX, f, len, fps, 0.0);
+                SetDirectAnimValueNoNotify(item, lParam.DirectionY, f, len, fps, useBlender ? 1.0 : -1.0);
+                SetDirectAnimValueNoNotify(item, lParam.DirectionZ, f, len, fps, 0.0);
+            }
+            else
+            {
+                SetDirectAnimValueNoNotify(item, item.Rotation, f, len, fps, 0.0);
+                if (Find3DRotateEffect(item) is { } rotEff)
+                {
+                    SetDirectAnimValueNoNotify(item, rotEff.X, f, len, fps, 0.0);
+                    SetDirectAnimValueNoNotify(item, rotEff.Y, f, len, fps, 0.0);
+                    SetDirectAnimValueNoNotify(item, rotEff.Z, f, len, fps, 0.0);
+                }
+            }
+            any = true;
+        }
+        if (any)
+        {
+            undoRedo?.Record();
+            DepthSortVideoPlayerPatch.SetTimelineChanged();
+        }
+    }
+
+    public void ResetSelectedScale(IReadOnlyList<IVideoItem> items, ViewportSceneSnapshot? snapshot, long fallbackFrame, int fallbackFps, UndoRedoManager? undoRedo)
+    {
+        bool any = false;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item.IsLocked) continue;
+            ResolveTiming(item, snapshot, fallbackFrame, fallbackFps, out long f, out long len, out int fps);
+            if (GetModelParam(item) is { } mParam)
+            {
+                SetDirectAnimValueNoNotify(item, mParam.ModelScale, f, len, fps, 100.0);
+                SetDirectAnimValueNoNotify(item, mParam.ScaleX, f, len, fps, 100.0);
+                SetDirectAnimValueNoNotify(item, mParam.ScaleY, f, len, fps, 100.0);
+                SetDirectAnimValueNoNotify(item, mParam.ScaleZ, f, len, fps, 100.0);
+            }
+            else if (GetLightParam(item) is { } lParam)
+            {
+                SetDirectAnimValueNoNotify(item, lParam.Range, f, len, fps, 1000.0);
+            }
+            else
+            {
+                SetDirectAnimValueNoNotify(item, item.Zoom, f, len, fps, 100.0);
+            }
+            any = true;
+        }
+        if (any)
+        {
+            undoRedo?.Record();
+            DepthSortVideoPlayerPatch.SetTimelineChanged();
+        }
+    }
+
+    private static void ResolveTiming(
+        IVideoItem item, ViewportSceneSnapshot? snapshot, long fallbackFrame, int fallbackFps,
+        out long f, out long len, out int fps)
+    {
+        var entry = snapshot?.Items.FirstOrDefault(x => x.Item == item);
+        f = entry?.ItemFrame ?? Math.Max(0, fallbackFrame - item.Frame);
+        len = entry?.ItemLength ?? Math.Max(1, item.Length);
+        fps = entry?.Fps ?? Math.Max(1, fallbackFps);
+    }
+
+    private void SetDirectAnimValue(IVideoItem item, Animation anim, long itemFrame, long itemLength, int fps, double newEvalValue)
+    {
+        SetDirectAnimValueNoNotify(item, anim, itemFrame, itemLength, fps, newEvalValue);
+        DepthSortVideoPlayerPatch.SetTimelineChanged();
+    }
+
+    private void SetDirectAnimValueNoNotify(IVideoItem item, Animation anim, long itemFrame, long itemLength, int fps, double newEvalValue)
+    {
+        if (!_editKeyFrameOnly || anim.AnimationType == AnimationType.なし || !anim.AnimationType.IsKeyFrameSupported() || anim.Values.Count <= 1)
+        {
+            double curEval = anim.GetValue(itemFrame, itemLength, fps);
+            double delta = newEvalValue - curEval;
+            if (Math.Abs(delta) < 1e-6) return;
+
+            if (anim.AnimationType == AnimationType.移動量指定)
+            {
+                anim.Values[0].Value = Math.Clamp(anim.Values[0].Value + delta, anim.MinValue, anim.MaxValue);
+            }
+            else
+            {
+                for (int i = 0; i < anim.Values.Count; i++)
+                {
+                    anim.Values[i].Value = Math.Clamp(anim.Values[i].Value + delta, anim.MinValue, anim.MaxValue);
+                }
+            }
+            return;
+        }
+
+        int kfSlot = FindNearestKeyFrameValueIndex(item, itemFrame, anim.Values.Count);
+        double curEvalKf = anim.GetValue(itemFrame, itemLength, fps);
+        double diff = newEvalValue - curEvalKf;
+        anim.Values[kfSlot].Value = Math.Clamp(anim.Values[kfSlot].Value + diff, anim.MinValue, anim.MaxValue);
     }
 
     private void SetAnimTarget(

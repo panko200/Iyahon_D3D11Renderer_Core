@@ -95,7 +95,7 @@ internal sealed class D3DRandomPlacementVideoEffect : VideoEffectBase
     [AnimationSlider("F0", "", 0, 1000)]
     public Animation Seed { get; } = new Animation(1, 0, 100000);
 
-    [Display(GroupName = "その他", Name = "元のアイテムを表示")]
+    [Display(GroupName = "その他", Name = "元アイテム表示")]
     [ToggleSlider]
     public bool IncludeOriginal
     {

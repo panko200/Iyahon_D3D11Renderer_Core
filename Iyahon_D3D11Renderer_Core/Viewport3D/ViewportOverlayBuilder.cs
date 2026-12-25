@@ -18,6 +18,7 @@ internal static class ViewportOverlayBuilder
 
     private static readonly Vector4 ColFrustum = new(0.75f, 0.80f, 0.90f, 0.55f);
     private static readonly Vector4 ColSelectedObb = new(1.0f, 0.72f, 0.20f, 0.95f);
+    private static readonly Vector4 ColUnselectedObb = new(0.52f, 0.64f, 0.80f, 0.42f);
 
     private static readonly Vector4 ColAxisX = new(0.95f, 0.25f, 0.30f, 1.0f);
     private static readonly Vector4 ColAxisY = new(0.35f, 0.90f, 0.30f, 1.0f);
@@ -25,12 +26,12 @@ internal static class ViewportOverlayBuilder
     private static readonly Vector4 ColCenter = new(0.95f, 0.95f, 0.95f, 1.0f);
     private static readonly Vector4 ColHover = new(1.00f, 0.90f, 0.25f, 1.0f);
 
-    public static void BuildFloorGrid(List<Viewport3DRenderer.OverlayVertex> lines, bool useBlenderAxis = false)
+    public static void BuildFloorGrid(List<Viewport3DRenderer.OverlayVertex> lines, bool useBlenderAxis = false, float step = 100f)
     {
         lines.Clear();
-        const float halfExtent = 2000f;
-        const float step = 100f;
-        int steps = (int)(halfExtent / step);
+        step = Math.Clamp(step, 10f, 500f);
+        int steps = Math.Clamp((int)MathF.Round(2000f / step), 10, 60);
+        float halfExtent = steps * step;
         Vector4 depthAxisCol = useBlenderAxis ? ColGridAxisY : ColGridAxisZ;
 
         for (int i = -steps; i <= steps; i++)
@@ -49,17 +50,63 @@ internal static class ViewportOverlayBuilder
         }
     }
 
+    public static void BuildModalAxisGuide(
+        List<Viewport3DRenderer.OverlayVertex> lines,
+        Vector3 pivot,
+        Modeling.AxisConstraintMode constraint,
+        in Matrix4x4 basis)
+    {
+        if (constraint == Modeling.AxisConstraintMode.None) return;
+
+        const float ext = 4000f;
+        Vector3 axX = Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitX, basis));
+        Vector3 axY = Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitY, basis));
+        Vector3 axZ = Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitZ, basis));
+
+        void DrawAxis(Vector3 dir, Vector4 col)
+        {
+            AddLine(lines, pivot - dir * ext, pivot + dir * ext, col);
+        }
+
+        switch (constraint)
+        {
+            case Modeling.AxisConstraintMode.X:
+                DrawAxis(axX, ColAxisX);
+                break;
+            case Modeling.AxisConstraintMode.Y:
+                DrawAxis(axY, ColAxisY);
+                break;
+            case Modeling.AxisConstraintMode.Z:
+                DrawAxis(axZ, ColAxisZ);
+                break;
+            case Modeling.AxisConstraintMode.ExcludeX:
+                DrawAxis(axY, new Vector4(ColAxisY.X, ColAxisY.Y, ColAxisY.Z, 0.75f));
+                DrawAxis(axZ, new Vector4(ColAxisZ.X, ColAxisZ.Y, ColAxisZ.Z, 0.75f));
+                break;
+            case Modeling.AxisConstraintMode.ExcludeY:
+                DrawAxis(axX, new Vector4(ColAxisX.X, ColAxisX.Y, ColAxisX.Z, 0.75f));
+                DrawAxis(axZ, new Vector4(ColAxisZ.X, ColAxisZ.Y, ColAxisZ.Z, 0.75f));
+                break;
+            case Modeling.AxisConstraintMode.ExcludeZ:
+                DrawAxis(axX, new Vector4(ColAxisX.X, ColAxisX.Y, ColAxisX.Z, 0.75f));
+                DrawAxis(axY, new Vector4(ColAxisY.X, ColAxisY.Y, ColAxisY.Z, 0.75f));
+                break;
+        }
+    }
+
     public static void BuildCameraFrustum(
         List<Viewport3DRenderer.OverlayVertex> lines,
         in Matrix4x4 ymmCameraMatrix,
         int videoW,
-        int videoH)
+        int videoH,
+        float perspectiveDistance = 1000f)
     {
         if (!Matrix4x4.Invert(ymmCameraMatrix, out var invCam))
             invCam = Matrix4x4.Identity;
 
-        float hw = Math.Max(64, videoW) * 0.5f;
-        float hh = Math.Max(64, videoH) * 0.5f;
+        float invFovScale = 1000f / DepthSortRenderer.ResolvePerspectiveDistance(perspectiveDistance);
+        float hw = Math.Max(64, videoW) * 0.5f * invFovScale;
+        float hh = Math.Max(64, videoH) * 0.5f * invFovScale;
 
         Vector3 eye = Vector3.Transform(new Vector3(0f, 0f, 1000f), invCam);
         Vector3 n0 = Vector3.Transform(new Vector3(-hw * 0.2f, -hh * 0.2f, 800f), invCam);
@@ -95,7 +142,8 @@ internal static class ViewportOverlayBuilder
         ViewportManipulator manipulator,
         IReadOnlyList<IVideoItem> selectedItems,
         bool showLights,
-        IVideoItem? skipObbItem = null)
+        IVideoItem? skipObbItem = null,
+        bool showAllWireBounds = false)
     {
         for (int i = 0; i < snapshot.Items.Count; i++)
         {
@@ -111,8 +159,11 @@ internal static class ViewportOverlayBuilder
                 continue;
             }
 
-            if (!isSelected) continue;
-            if (ReferenceEquals(entry.Item, skipObbItem)) continue;
+            if (!isSelected && !showAllWireBounds) continue;
+            if (isSelected && ReferenceEquals(entry.Item, skipObbItem)) continue;
+            if (!isSelected && entry.Kind == ViewportItemKind.BuiltInModel) continue;
+
+            Vector4 obbCol = isSelected ? ColSelectedObb : ColUnselectedObb;
 
             if (entry.Kind == ViewportItemKind.BuiltInModel && entry.ModelSpec != null)
             {
@@ -150,7 +201,7 @@ internal static class ViewportOverlayBuilder
                         LocalRotationDeg = ov.ModelLocalRotDeg ?? sp.LocalRotationDeg,
                     };
                 }
-                var world = DepthSortRenderer.BuildObjModelMatrix(new RenderItem { DrawDescription = desc, Srv = null, UseBlenderAxis = entry.UsesBlenderAxis }, dummy);
+                var world = DepthSortRenderer.BuildObjModelMatrix(new RenderItem { DrawDescription = desc, Srv = null, UseBlenderAxis = entry.UsesBlenderAxis, CenterPoint3D = entry.CenterPoint3D }, dummy);
                 Vector3 bMin = dummy.BoundsMin;
                 Vector3 bMax = dummy.BoundsMax;
                 if (Vector3.DistanceSquared(bMax, bMin) < 1e-6f)
@@ -158,7 +209,7 @@ internal static class ViewportOverlayBuilder
                     bMin = new Vector3(-1f, -1f, -1f);
                     bMax = new Vector3(1f, 1f, 1f);
                 }
-                AddWorldObb(lines, world, bMin, bMax, ColSelectedObb);
+                AddWorldObb(lines, world, bMin, bMax, obbCol);
             }
             else
             {
@@ -171,10 +222,11 @@ internal static class ViewportOverlayBuilder
                     BoundsCenterX = entry.BoundsCenterX,
                     BoundsCenterY = entry.BoundsCenterY,
                     UseBlenderAxis = entry.UsesBlenderAxis,
+                    CenterPoint3D = entry.CenterPoint3D,
                 };
                 var world = DepthSortRenderer.BuildModelMatrix(ri);
                 float hz = entry.Kind == ViewportItemKind.D3DEffect ? 0.5f : 0.02f;
-                AddWorldObb(lines, world, new Vector3(-0.5f, -0.5f, -hz), new Vector3(0.5f, 0.5f, hz), ColSelectedObb);
+                AddWorldObb(lines, world, new Vector3(-0.5f, -0.5f, -hz), new Vector3(0.5f, 0.5f, hz), obbCol);
             }
         }
     }
@@ -396,7 +448,7 @@ internal static class ViewportOverlayBuilder
         }
     }
 
-    private static void AddWorldObb(
+    internal static void AddWorldObb(
         List<Viewport3DRenderer.OverlayVertex> lines,
         in Matrix4x4 world,
         Vector3 min,

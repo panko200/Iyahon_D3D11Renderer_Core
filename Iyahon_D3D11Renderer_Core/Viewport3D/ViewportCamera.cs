@@ -39,15 +39,16 @@ internal sealed class ViewportCamera
 
     public Vector3 CameraPosition => Target + GetCameraOffset();
 
-    public static float ComputeYmmVerticalFovDegrees(int videoHeight)
+    public static float ComputeYmmVerticalFovDegrees(int videoHeight, float perspectiveDistance = 1000f)
     {
         float h = Math.Max(64, videoHeight) * 0.5f;
-        return 2f * MathF.Atan(h / 1000f) * (180f / MathF.PI);
+        float effDist = DepthSortRenderer.ResolvePerspectiveDistance(perspectiveDistance);
+        return 2f * MathF.Atan(h / effDist) * (180f / MathF.PI);
     }
 
-    public void SetVideoHeight(int videoHeight)
+    public void SetVideoHeight(int videoHeight, float perspectiveDistance = 1000f)
     {
-        FovDegrees = ComputeYmmVerticalFovDegrees(videoHeight);
+        FovDegrees = ComputeYmmVerticalFovDegrees(videoHeight, perspectiveDistance);
     }
 
     public void Reset(int videoHeight = 1080)
@@ -153,9 +154,9 @@ internal sealed class ViewportCamera
     /// YMM4の Camera 行列（カメラ空間原点がZ=+1000、視線は-Z、上は-Y）を
     /// ViewportCamera の Target/Distance/Yaw/Pitch/Roll にそのまま同期する。
     /// </summary>
-    public void MatchYmmCamera(in Matrix4x4 ymmCameraMatrix, int videoHeight)
+    public void MatchYmmCamera(in Matrix4x4 ymmCameraMatrix, int videoHeight, float perspectiveDistance = 1000f)
     {
-        SetVideoHeight(videoHeight);
+        SetVideoHeight(videoHeight, perspectiveDistance);
         IsOrthographic = false;
         OrthoScale = 1f;
 

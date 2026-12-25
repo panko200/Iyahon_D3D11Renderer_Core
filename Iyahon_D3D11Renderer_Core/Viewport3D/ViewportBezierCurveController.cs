@@ -100,7 +100,7 @@ internal sealed class ViewportBezierCurveController
             LocalScale = lScale,
             LocalRotationDeg = lRot,
         };
-        worldMatrix = DepthSortRenderer.BuildObjModelMatrix(new RenderItem { DrawDescription = effDesc, Srv = null, UseBlenderAxis = entry.UsesBlenderAxis }, dummy);
+        worldMatrix = DepthSortRenderer.BuildObjModelMatrix(new RenderItem { DrawDescription = effDesc, Srv = null, UseBlenderAxis = entry.UsesBlenderAxis, CenterPoint3D = entry.CenterPoint3D }, dummy);
         return true;
     }
 
